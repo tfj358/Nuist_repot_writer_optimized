@@ -4727,6 +4727,14 @@ def scan_manifest(t):
 def note_source_version(t, sources):
     # Reuse an accepted layout only while the cover, Markdown and figures still match.
     digest = hashlib.sha256(json.dumps(t.info, sort_keys=True).encode())
+    # A corrected explanation may depend on the courseware or exam paper.
+    digest.update(json.dumps([t.materials, t.opts.get('chapters'), t.opts.get('extra')], sort_keys=True).encode())
+    for entry in t.materials:
+        for field in ('path', 'text'):
+            if entry.get(field):
+                evidence = (t.path / entry[field]).resolve()
+                if evidence.is_relative_to(t.mat_dir.resolve()) and evidence.is_file():
+                    digest.update(pdf_review.file_version(evidence))
     images = sorted(p for p in t.note_dir.rglob('*') if p.is_file() and
                     p.suffix.lower() in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp'})
     for path in [*sources, *images]:
@@ -4742,8 +4750,6 @@ def normalize_reviews(opts, notes=False, previous=None):
         export = True
     opts['export_pdf'] = export
     opts['review_pdf'] = export and bool(opts.get('review_pdf', previous.get('review_pdf', True)))
-    if notes:
-        return {}
     content = bool(opts.get('content_review', previous.get('content_review', False)))
     model = opts.get('review_model', previous.get('review_model', ''))
     effort = opts.get('review_effort', previous.get('review_effort', ''))
@@ -4760,7 +4766,7 @@ def finish_report(t, target, opts, env):
     report = t.review = dict(file=target.name, pdf=False, driver=driver_for(opts),
                              model=opts.get('model', ''), effort=opts.get('effort', ''), status='skipped', message='仅生成 DOCX')
 
-    if not t.is_note and opts.get('review_model'):
+    if opts.get('review_model'):
         report.update(model=opts['review_model'], effort=opts.get('review_effort', ''))
 
     def stage(message):
@@ -4793,13 +4799,19 @@ def finish_report(t, target, opts, env):
                      and previous.get('docx_hash') == pdf_review.file_version(target).hex())
             if not reuse:
                 build_note_docx(t, sources)
-            elif not opts.get('export_pdf'):
+            elif not opts.get('export_pdf') and not opts.get('content_review'):
                 report = t.review = previous.copy()
                 return
             report.update(sources=version, docx_hash=pdf_review.file_version(target).hex())
-        else:
-            stage('正在检查模板和测量表')
-            content = report['content'] = dict(status='unverified', message='内容核验未完成')
+            if reuse and not opts.get('content_review') and previous.get('content'):
+                report['content'] = previous['content']
+            if opts.get('content_review') and opts.get('_manual'):
+                stage('正在读取历史笔记的扫描材料')
+                scan_manifest(t)
+        if 'content' not in report:
+            stage('正在核对笔记章节和数据' if t.is_note else '正在检查模板和测量表')
+            content = report['content'] = dict(status='unverified', message='内容核验未完成',
+                                               model=report['model'], effort=report['effort'])
             try:
                 content_review.review(t, target, opts, ask, stage, lambda text: redact_text(text, run.redact), content)
                 if content['status'] == 'local':
@@ -4814,6 +4826,11 @@ def finish_report(t, target, opts, env):
             except Exception as exc:
                 content.update(status='unverified', message=redact_text(f'内容核验未完成：{exc}', run.redact))
             run.add('app', content['message'])
+            if t.is_note:
+                report['docx_hash'] = pdf_review.file_version(target).hex()
+                if note_source_version(t, note_export_sources(t)) != version:
+                    content.update(status='unverified', message='复核期间笔记源文件已更新，请重新整合')
+                    raise ValueError(content['message'])
         if not opts.get('export_pdf', True):
             report['message'] = '未启用 PDF 导出，已跳过逐页复核'
             return
@@ -4851,7 +4868,8 @@ def save_review(t, target):
     if report.get('content'):
         try:
             report['docx_hash'] = pdf_review.file_version(target).hex()
-            report['figures'] = content_review.audit_figures(t, target)
+            if not t.is_note:
+                report['figures'] = content_review.audit_figures(t, target)
         except Exception as exc:
             report['figures'] = '图片结构检查未完成'
             t.run.add('error', f'图片结构检查失败：{exc}')
@@ -4888,13 +4906,17 @@ def export_notes(t, fmt, body):
             return dict(ok=False, error='请先结束当前笔记任务')
         if not note_export_sources(t):
             return dict(ok=False, error='还没有可导出的笔记内容')
-        opts = dict(t.opts, export_pdf=fmt == 'pdf', review_pdf=fmt == 'pdf' and bool(body.get('review_pdf')))
-        if opts['review_pdf']:
-            for key in ('driver', 'model', 'effort', 'api_key'):
+        opts = dict(t.opts, export_pdf=fmt == 'pdf', review_pdf=fmt == 'pdf' and bool(body.get('review_pdf')),
+                    content_review=bool(body.get('content_review')), _manual=True)
+        if opts['review_pdf'] or opts['content_review']:
+            if body.get('driver') and body['driver'] != driver_for(opts):
+                opts.update(model='', effort='', review_model='', review_effort='')
+            for key in ('driver', 'model', 'effort', 'review_model', 'review_effort', 'api_key'):
                 if key in body:
                     opts[key] = body[key]
             try:
                 drivers.selection(driver_for(opts), opts, dsh_home())
+                normalize_reviews(opts, notes=True)
             except ValueError as exc:
                 return dict(ok=False, error=str(exc))
         driver = driver_for(opts)
@@ -4909,6 +4931,12 @@ def export_notes(t, fmt, body):
         run.lines = list(t.run.lines)
         if key:
             run.redact.append(key)
+        if 'content_review' in body:
+            t.opts['content_review'] = opts['content_review']
+        if opts['review_pdf'] or opts['content_review']:
+            for name in ('driver', 'model', 'effort', 'review_model', 'review_effort'):
+                if name in opts:
+                    t.opts[name] = opts[name]
         t.run = run
 
     def work():
@@ -4993,6 +5021,8 @@ def _start_run(t, opts, resume):
         scans = scan_manifest(t)
         if scans:
             prompt += '\n请逐页查看以下扫描材料，仅使用所选范围。\n' + scans
+    if t.is_note:
+        prompt += '\n请在制作说明中列出所选章节与来源页、真题统计依据或估算方法，逐项核对公式条件、单位、例题答案及附录。无试卷时星级仅表示估算的复习优先级，图例使用“重点掌握、优先、常规、了解、选读”，不得写成必考或历史考频。不要在正文保留待填提示。'
     if t.is_note and driver != 'dsh':
         prompt += workflow.note_delivery_prompt(t, driver)
     elif not t.is_note and driver != 'workbuddy':
@@ -5243,7 +5273,7 @@ def _start_run(t, opts, resume):
         want_name = clean_outname((opts or {}).get("outname") or "")
         if code == 0 and has_output:
             if t.is_note:
-                if opts.get('export_pdf', True):
+                if opts.get('export_pdf', True) or opts.get('content_review'):
                     finish_report(t, t.out_dir / '复习笔记整合版.docx', opts, env)
                 files = t.note_files()
                 t.run.add("app", f"✅ 复习笔记已生成：{t.note_dir}"
@@ -5884,6 +5914,7 @@ class Handler(BaseHTTPRequestHandler):
                     'driver': driver, 'model': model, 'effort': effort,
                     "permission_mode": permission_mode(opts),
                     "extra": opts.get("extra") or "",
+                    **review_settings,
                     "chapters": opts["chapters"],
                     'export_pdf': bool(opts.get('export_pdf', True)),
                     'review_pdf': bool(opts.get('review_pdf', True)),
@@ -5966,6 +5997,7 @@ class Handler(BaseHTTPRequestHandler):
                     'driver': driver, 'model': model, 'effort': effort,
                     "permission_mode": permission_mode(opts),
                     "extra": opts.get("extra") or "",
+                    **review_settings,
                     "chapters": opts["chapters"],
                     'export_pdf': bool(opts.get('export_pdf', True)),
                     'review_pdf': bool(opts.get('review_pdf', True)),

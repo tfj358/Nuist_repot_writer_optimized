@@ -560,9 +560,19 @@ kill              # 关闭启动的软件"></textarea>
         <label class="field wide"><span>思考强度</span><select id="nEffort"><option value="">默认</option></select></label>
         <div class="field wide">
           <span>输出</span>
-          <label class="chk"><input type="checkbox" id="nPdf" checked> 同时导出整合 Word 和 PDF</label>
+          <label class="chk"><input type="checkbox" id="nContent" checked> 独立核对章节、考频、公式与例题，尝试修订整合 Word 一次</label>
+          <span class="muted small">内容复核会发送笔记正文、课件与试卷摘录及最多 4 张扫描页，按批消耗 Token。分章 Markdown 保留原文。</span>
+          <label class="chk"><input type="checkbox" id="nPdf" checked> 导出整合 Word 和 PDF</label>
           <label class="chk"><input type="checkbox" id="nReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
         </div>
+        <label class="field wide">
+          <span>复核模型（内容和 PDF）</span>
+          <select id="nReviewModel"><option value="">沿用写作模型及思考强度</option></select>
+        </label>
+        <label class="field wide">
+          <span>复核思考强度</span>
+          <select id="nReviewEffort"><option value="">默认</option></select>
+        </label>
         <label class="field wide">
           <span>执行权限</span>
           <select id="nPermission">

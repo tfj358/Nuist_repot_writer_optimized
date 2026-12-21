@@ -155,3 +155,92 @@ class ReviewTests(unittest.TestCase):
             app.scan_manifest(self.task)
         render.assert_called_once()
         self.assertEqual(len(self.task.scan_images), 1)
+
+
+class NoteContentTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.task = app.Task('notes', Path(folder.name), {'course': '电路'}, 'notes')
+        self.task.init_dirs()
+        self.task.note_dir.mkdir()
+        self.task.opts = dict(driver='codex', chapters=['第一章'])
+        self.task.materials = [dict(path='材料/课件.txt', role='courseware')]
+        (self.task.mat_dir / '课件.txt').write_text('电压恒定时，电阻越大，电流越小。', 'utf8')
+        self.chapter = self.task.note_dir / '01-第一章.md'
+        self.chapter.write_text('# 第一章\n\n电压恒定时，电阻越大，电流越大。', 'utf8')
+        (self.task.note_dir / '00-分析.md').write_text('# 估算\n\n无试卷。', 'utf8')
+        (self.task.note_dir / '99-附录.md').write_text('# 附录\n\n欧姆定律', 'utf8')
+
+    def reviewed(self, fail=False):
+        calls = []
+
+        def ask(folder, prompt, driver, command, env, run, stop, model, images):
+            calls.append((model, command))
+            data = json.loads(prompt.splitlines()[-1])
+            key = next(k for k, value in data['正文'].items() if '电压恒定' in value)
+            if len(calls) == 1:
+                reply = dict(checks=[content.check('电流方向', 'issue', key + ' 方向有误')],
+                             edits=[dict(paragraph=key, text='电压恒定时，电阻越大，电流越小。')])
+            else:
+                reply = dict(checks=[content.check('电流方向', 'unknown' if fail else 'pass', key)])
+            return json.dumps(reply), set()
+
+        models = [dict(id='reader', efforts=['high'])]
+        with patch.object(app.drivers, 'catalog', return_value=(models, '')), \
+                patch.object(app, 'find_codex', return_value='codex'), \
+                patch.object(app.pdf_review, 'ask_attached', ask):
+            result = app.export_notes(self.task, 'docx', dict(content_review=True,
+                                      review_model='reader', review_effort='high'))
+        self.assertEqual(len(calls), 2, result)
+        for model, command in calls:
+            self.assertEqual(model, 'reader')
+            self.assertIn('model_reasoning_effort="high"', command)
+        return result
+
+    def test_accepted_content_only_and_history(self):
+        before = self.chapter.read_bytes()
+        result = self.reviewed()
+        self.assertEqual(result['review']['content']['status'], 'revised')
+        self.assertFalse(result['review']['pdf'])
+        self.assertEqual(self.chapter.read_bytes(), before)
+        self.assertTrue(any('电流越小' in p.text for p in Document(result['docx']).paragraphs))
+        restored = app.Task.load(self.task.path)
+        self.assertEqual(restored.opts['review_effort'], 'high')
+        self.assertEqual(restored.review['content'], result['review']['content'])
+        self.assertIn('已修订正文', (self.task.out_dir / '制作说明.md').read_text('utf8'))
+        with patch.object(app, 'export_pdf', return_value={'ok': True}):
+            pdf = app.export_notes(restored, 'pdf', {})
+        self.assertEqual(pdf['review']['content'], result['review']['content'])
+
+    def test_updated_material_invalidates_review(self):
+        self.reviewed()
+        (self.task.mat_dir / '课件.txt').write_text('课件修订', 'utf8')
+        result = app.export_notes(self.task, 'docx', {})
+        self.assertEqual(result['review']['content']['status'], 'local')
+        self.assertFalse(result['review']['pdf'])
+
+    def test_recheck_rejected(self):
+        result = self.reviewed(fail=True)
+        self.assertEqual(result['review']['content']['status'], 'manual')
+        self.assertTrue(any('电流越大' in p.text for p in Document(result['docx']).paragraphs))
+
+    def test_local_missing_and_frequency(self):
+        self.chapter.write_text('# 第一章\n\n★★★★★ 必考\n\n[图片缺失：波形]', 'utf8')
+        result = app.export_notes(self.task, 'docx', {})
+        checks = result['review']['content']['checks']
+        self.assertEqual({c['item'] for c in checks if c['status'] == 'issue'}, {'笔记占位符或缺图', '考频依据'})
+
+    def test_long_notes_cover_all_batches(self):
+        body = {f'P{n}': '例题' * 5000 for n in range(7)}
+        groups = list(content.note_batches(body))
+        self.assertGreater(len(groups), 1)
+        self.assertEqual([k for batch in groups for k in batch], list(body))
+
+    def test_review_settings_resume_and_validation(self):
+        opts = dict(driver='dsh')
+        prev = dict(content_review=True, review_model='reader', review_effort='medium')
+        with patch.object(app.drivers, 'catalog', return_value=([dict(id='reader', efforts=['medium'])], '')):
+            self.assertEqual(app.normalize_reviews(opts, True, prev), prev)
+            with self.assertRaises(ValueError):
+                app.normalize_reviews(dict(opts, review_effort='high'), True)
