@@ -33,6 +33,7 @@ import urllib.request
 import drivers
 import workflow
 import pdf_review
+import content_review
 import replay as replay_engine   # 自动复现引擎（同目录 replay.py）
 
 # ---------------------------------------------------------------- 基础路径
@@ -4692,7 +4693,10 @@ def report_files(t):
 
 def scan_manifest(t):
     t.scan_images = []
+    t.review_scans = []
+    t.scan_incomplete = False
     lines = []
+    rendered = {}
     for entry in [*t.materials, t.template]:
         if not entry or not entry.get('scan_pages'):
             continue
@@ -4700,12 +4704,20 @@ def scan_manifest(t):
         if not src.is_relative_to(t.path.resolve()) or src.suffix.lower() != '.pdf':
             continue
         try:
-            pages = pdf_review.render(src, t.work_dir / ('scan-' + uuid.uuid4().hex[:8]))
+            version = pdf_review.file_version(src)
+            if version not in rendered:
+                rendered[version] = pdf_review.render(src, t.work_dir / ('scan-' + uuid.uuid4().hex[:8]))
+            pages = rendered[version]
             for number in entry['scan_pages']:
                 page = pages[number - 1].relative_to(t.path).as_posix()
+                if page in t.scan_images:
+                    continue
                 t.scan_images.append(page)
+                if entry is not t.template:
+                    t.review_scans.append((src.name, number, page))
                 lines.append(f'{src.name} 第 {number} 页：{page}')
         except Exception as exc:
+            t.scan_incomplete = True
             warning = f'{src.name} 渲染失败，请在制作说明中列出未核实的页面。'
             t.run.add('error', f'{warning} {exc}')
             lines.append(warning)
@@ -4723,11 +4735,33 @@ def note_source_version(t, sources):
     return digest.hexdigest()
 
 
+def normalize_reviews(opts, notes=False, previous=None):
+    previous = previous or {}
+    export = bool(opts.get('export_pdf', previous.get('export_pdf', True)))
+    if opts.get('review_pdf') is True:
+        export = True
+    opts['export_pdf'] = export
+    opts['review_pdf'] = export and bool(opts.get('review_pdf', previous.get('review_pdf', True)))
+    if notes:
+        return {}
+    content = bool(opts.get('content_review', previous.get('content_review', False)))
+    model = opts.get('review_model', previous.get('review_model', ''))
+    effort = opts.get('review_effort', previous.get('review_effort', ''))
+    if model or effort:
+        model, effort = drivers.selection(driver_for(opts), dict(model=model, effort=effort), dsh_home())
+    settings = dict(content_review=content, review_model=model, review_effort=effort)
+    opts.update(settings)
+    return settings
+
+
 def finish_report(t, target, opts, env):
     run = t.run
     previous = t.review
     report = t.review = dict(file=target.name, pdf=False, driver=driver_for(opts),
                              model=opts.get('model', ''), effort=opts.get('effort', ''), status='skipped', message='仅生成 DOCX')
+
+    if not t.is_note and opts.get('review_model'):
+        report.update(model=opts['review_model'], effort=opts.get('review_effort', ''))
 
     def stage(message):
         run.review_stage = message
@@ -4736,8 +4770,8 @@ def finish_report(t, target, opts, env):
             raise InterruptedError
 
     def ask(workspace, prompt, pages=()):
-        driver = driver_for(opts)
-        model, effort = opts.get('model', ''), opts.get('effort', '')
+        driver = report['driver']
+        model, effort = report['model'], report['effort']
         if driver != 'dsh':
             base = codex_launch_command(find_codex(), workspace, 'read-only') if driver == 'codex' else drivers.discover_wb(CONFIG)[0]
             command = drivers.command(driver, base, model, effort, workspace)
@@ -4763,7 +4797,25 @@ def finish_report(t, target, opts, env):
                 report = t.review = previous.copy()
                 return
             report.update(sources=version, docx_hash=pdf_review.file_version(target).hex())
+        else:
+            stage('正在检查模板和测量表')
+            content = report['content'] = dict(status='unverified', message='内容核验未完成')
+            try:
+                content_review.review(t, target, opts, ask, stage, lambda text: redact_text(text, run.redact), content)
+                if content['status'] == 'local':
+                    if any(c['status'] != 'pass' for c in content['checks']):
+                        content['message'] += '，有待确认项'
+                else:
+                    content['message'] = {'passed': '内容核验通过', 'manual': '内容需人工确认，保留初稿',
+                                          'revised': '已修订正文并通过内容复查'}[content['status']]
+            except InterruptedError:
+                content.update(status='canceled', message='已中止内容核验')
+                raise
+            except Exception as exc:
+                content.update(status='unverified', message=redact_text(f'内容核验未完成：{exc}', run.redact))
+            run.add('app', content['message'])
         if not opts.get('export_pdf', True):
+            report['message'] = '未启用 PDF 导出，已跳过逐页复核'
             return
         stage('正在用本机 Word 导出 PDF')
         result = export_pdf(target)
@@ -4791,11 +4843,42 @@ def finish_report(t, target, opts, env):
                 report[key] = {k: redact_text(v, run.redact) for k, v in report[key].items()}
         report['message'] = redact_text(report['message'], run.redact)
         run.add('app', report['message'])
-        try:
-            (t.path / '验收.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), 'utf8')
-        except OSError as exc:
-            run.add('error', f'保存复核记录失败：{exc}')
+        save_review(t, target)
 
+
+def save_review(t, target):
+    report = t.review
+    if report.get('content'):
+        try:
+            report['docx_hash'] = pdf_review.file_version(target).hex()
+            report['figures'] = content_review.audit_figures(t, target)
+        except Exception as exc:
+            report['figures'] = '图片结构检查未完成'
+            t.run.add('error', f'图片结构检查失败：{exc}')
+        try:
+            content_review.sync_notes(t, report)
+        except (OSError, UnicodeError) as exc:
+            report['message'] += '；制作说明同步失败'
+            t.run.add('error', f'制作说明同步失败：{exc}')
+    try:
+        (t.path / '验收.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), 'utf8')
+    except OSError as exc:
+        t.run.add('error', f'保存复核记录失败：{exc}')
+
+
+def record_manual_pdf(t, src):
+    previous = t.review
+    report = dict(file=src.name, pdf=True, status='unverified', message='手动导出，未逐页复核')
+    if previous.get('content'):
+        if previous.get('docx_hash') == pdf_review.file_version(src).hex():
+            for key in ('content', 'driver', 'model', 'effort'):
+                if key in previous:
+                    report[key] = previous[key]
+        else:
+            report['content'] = dict(status='unverified', message='正文已变更，先前的内容核验已失效')
+    t.review = report
+    save_review(t, src)
+    t.save()
 
 
 def export_notes(t, fmt, body):
@@ -4914,6 +4997,8 @@ def _start_run(t, opts, resume):
         prompt += workflow.note_delivery_prompt(t, driver)
     elif not t.is_note and driver != 'workbuddy':
         prompt += workflow.HOST_FALLBACK
+    if not t.is_note:
+        prompt += content_review.WRITING_RULES
     prompt_path.write_text(prompt, "utf-8")
     t.work_dir.mkdir(parents=True, exist_ok=True)
     if t.is_note:
@@ -5781,6 +5866,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 driver = driver_for(opts)
                 model, effort = drivers.selection(driver, opts, dsh_home())
+                review_settings = normalize_reviews(opts, t.is_note)
             except ValueError as exc:
                 return self._err(str(exc))
             if t.is_note:
@@ -5813,6 +5899,7 @@ class Handler(BaseHTTPRequestHandler):
             # 记住本轮选项，历史任务里能还原
             t.opts = {
                 'driver': driver, 'model': model, 'effort': effort,
+                **review_settings,
                 "outname": opts.get("outname") or "",
                 "export_pdf": bool(opts.get("export_pdf", True)),
                 "review_pdf": bool(opts.get("review_pdf", True)),
@@ -5858,6 +5945,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 driver = driver_for(opts)
                 model, effort = drivers.selection(driver, opts, dsh_home())
+                review_settings = normalize_reviews(opts, t.is_note, t.opts)
             except ValueError as exc:
                 return self._err(str(exc))
             if t.is_note:
@@ -5898,6 +5986,7 @@ class Handler(BaseHTTPRequestHandler):
                 opts.pop("outname", None)
             t.opts = {
                 'driver': driver, 'model': model, 'effort': effort,
+                **review_settings,
                 "outname": opts.get("outname") or "",
                 "export_pdf": bool(opts.get("export_pdf", True)),
                 "review_pdf": bool(opts.get("review_pdf", True)),
@@ -5986,17 +6075,17 @@ class Handler(BaseHTTPRequestHandler):
             if t.is_note:
                 return self._err("复习笔记是 Markdown，不需要导出 PDF")
             docxs = [t.out_dir / "实验报告.docx"] + list(t.out_dir.rglob("*.docx"))
-            if t.run.state == 'running':
-                return self._err('任务运行期间请等待自动导出')
-            if t.review.get('file'):
-                docxs = [t.out_dir / Path(t.review['file']).name]
-            src = next((d for d in docxs if d.exists()), None)
-            if not src:
-                return self._err("还没有 DOCX")
-            result = export_pdf(src)
-            if result.get('ok'):
-                t.review = dict(file=src.name, pdf=True, status='unverified', message='手动导出，未逐页复核')
-                t.save()
+            with t.start_lock:
+                if t.run.state == 'running':
+                    return self._err('任务运行期间请等待自动导出')
+                if t.review.get('file'):
+                    docxs = [t.out_dir / Path(t.review['file']).name]
+                src = next((d for d in docxs if d.exists()), None)
+                if not src:
+                    return self._err("还没有 DOCX")
+                result = export_pdf(src)
+                if result.get('ok'):
+                    record_manual_pdf(t, src)
             return self._json(result)
 
         m = re.match(r"^/api/task/([^/]+)/note/export$", p)

@@ -313,9 +313,19 @@ kill              # 关闭启动的软件"></textarea>
         </label>
         <div class="field wide">
           <span>输出</span>
+          <label class="chk"><input type="checkbox" id="fContent" checked> 独立核对实验要求、计算和原理，尝试修订正文一次</label>
+          <span class="muted small">额外消耗模型 Token。复核会读取正文、材料文本、证据笔记和最多 4 张扫描页。</span>
           <label class="chk"><input type="checkbox" id="fPdf" checked> 同时导出 PDF</label>
           <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
         </div>
+        <label class="field wide">
+          <span>复核模型（内容和 PDF）</span>
+          <select id="reviewModel"><option value="">沿用写作模型及思考强度</option></select>
+        </label>
+        <label class="field wide">
+          <span>复核思考强度</span>
+          <select id="reviewEffort"><option value="">默认</option></select>
+        </label>
         <label class="field wide">
           <span>执行权限</span>
           <select id="fPermission">

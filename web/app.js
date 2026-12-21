@@ -146,7 +146,12 @@ function createModelControls(taskState) {
   }
 
   function modelSelection() {
-    return { model: modelSelect.value, effort: effortSelect.value };
+    const selection = { model: modelSelect.value, effort: effortSelect.value };
+    if (!notes) {
+      selection.review_model = $('reviewModel').value;
+      selection.review_effort = $('reviewEffort').value;
+    }
+    return selection;
   }
 
   function rememberModel() {
@@ -158,6 +163,10 @@ function createModelControls(taskState) {
   }
 
   function lockModelControls(locked) {
+    if (!notes) {
+      $('reviewModel').disabled = locked;
+      $('reviewEffort').disabled = locked || !$('reviewModel').value;
+    }
     for (const control of [modelSelect, effortSelect, search, refresh]) {
       control.disabled = locked;
     }
@@ -176,6 +185,15 @@ function createModelControls(taskState) {
       search.value = '';
       populateModels(selection.model || '');
       renderEfforts(selection.effort);
+      if (!notes) {
+        const review = $('reviewModel');
+        review.replaceChildren(new Option('沿用写作模型及思考强度', ''),
+          ...models.map(m => new Option(m.name + ' · ' + m.id, m.id)));
+        review.value = selection.review_model || '';
+        if (!review.value) review.value = '';
+        renderEfforts(selection.review_effort, review, $('reviewEffort'));
+        if (selection.review_model && !review.value) toast('原复核模型不可用，已恢复沿用写作模型');
+      }
       if (selection.model && modelSelect.value !== selection.model) {
         toast('原模型已不在目录中，已恢复默认设置');
       } else if (selection.effort && effortSelect.value !== selection.effort) {
@@ -187,6 +205,10 @@ function createModelControls(taskState) {
       if (seq !== modelSeq) return;
       modelSelect.replaceChildren(new Option('沿用执行器默认设置', ''));
       models = [];
+      if (!notes) {
+        $('reviewModel').replaceChildren(new Option('沿用写作模型及思考强度', ''));
+        renderEfforts('', $('reviewModel'), $('reviewEffort'));
+      }
       modelHint.textContent = error.message;
     } finally {
       if (seq === modelSeq) {
@@ -209,13 +231,13 @@ function createModelControls(taskState) {
     modelSelect.value = models.some(m => m.id === selected) ? selected : '';
   }
 
-  function renderEfforts(value = '') {
-    const model = models.find(m => m.id === modelSelect.value);
+  function renderEfforts(value = '', source = modelSelect, target = effortSelect) {
+    const model = models.find(m => m.id === source.value);
     const labels = {off:'关闭', none:'关闭', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'最高', ultra:'Ultra'};
     const levels = model?.efforts || [];
     const options = levels.map(level => new Option(labels[level] + ' · ' + level, level));
-    effortSelect.replaceChildren(new Option('沿用默认设置', ''), ...options);
-    effortSelect.value = levels.includes(value) ? value : '';
+    target.replaceChildren(new Option('沿用默认设置', ''), ...options);
+    target.value = levels.includes(value) ? value : '';
   }
 
   function updateModelHint() {
@@ -224,7 +246,11 @@ function createModelControls(taskState) {
     const reviewing = $(notes ? 'nPdf' : 'fPdf').checked && $(notes ? 'nReview' : 'fReview').checked;
     const pics = taskState.materials.some(m => m.kind === '图片' || m.images?.length || m.scan_pages?.length);
     hint.style.color = (pics || reviewing) && model?.images === false ? 'var(--red)' : '';
-    if (!model) {
+    const reviewer = notes ? model : models.find(m => m.id === $('reviewModel').value) || model;
+    if (reviewing && reviewer?.images === false) {
+      hint.style.color = 'var(--red)';
+      hint.textContent = '复核模型需要支持图片输入才能逐页复核 PDF';
+    } else if (!model) {
       hint.textContent = hint.dataset.note || '使用当前执行器的模型、渠道与思考设置';
     } else if (model.images === false) {
       hint.textContent = notes ? '不支持图片理解，扫描课件、试卷和 PDF 逐页复核请选视觉模型' : '不支持图片理解，实验截图、扫描件及 PDF 逐页复核需要视觉模型';
@@ -241,6 +267,15 @@ function createModelControls(taskState) {
     rememberModel();
   };
   effortSelect.onchange = rememberModel;
+  if (!notes) {
+    $('reviewModel').onchange = () => {
+      renderEfforts('', $('reviewModel'), $('reviewEffort'));
+      $('reviewEffort').disabled = !$('reviewModel').value;
+      rememberModel();
+      updateModelHint();
+    };
+    $('reviewEffort').onchange = rememberModel;
+  }
   driver.onchange = () => {
     updateDriverUI();
     loadModels();
@@ -629,13 +664,13 @@ function applyTask(task, restore = false) {
   const o = task.opts || {};
   $('fOutName').value = o.outname || '';
   $('fPdf').checked = o.export_pdf !== false;
-  $('fReview').checked = o.review_pdf !== false;
-  $('fReview').disabled = !$('fPdf').checked;
+  $('fReview').checked = $('fPdf').checked && o.review_pdf !== false;
+  $('fContent').checked = o.content_review !== false;
   if (o.course_key) $('fCourseKey').value = o.course_key;
   if (o.permission_mode) $('fPermission').value = o.permission_mode;
   if (restore) {
     $('fDriver').value = o.driver || 'dsh';
-    reportModels.loadModels({model: o.model || '', effort: o.effort || ''});
+    reportModels.loadModels(o);
   }
   reportModels.updateDriverUI();
   reportModels.updateModelHint();
@@ -883,6 +918,7 @@ async function runTask() {
         course_key: $('fCourseKey').value,
         export_pdf: $('fPdf').checked,
         review_pdf: $('fReview').checked,
+        content_review: $('fContent').checked,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
         driver: $('fDriver').value,
@@ -959,6 +995,7 @@ async function resumeTask() {
         course_key: $('fCourseKey').value,
         export_pdf: $('fPdf').checked,
         review_pdf: $('fReview').checked,
+        content_review: $('fContent').checked,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
         driver: $('fDriver').value,
@@ -1174,6 +1211,34 @@ function showReview(result, review = {}) {
   result.hidden = !review.message;
   const warning = ['manual', 'unverified', 'canceled'].includes(review.status);
   result.textContent = (warning ? '⚠ ' : '') + (review.message || '');
+  const content = review.content;
+  if (content) {
+    const labels = {pass: '通过', issue: '有问题', unknown: '待核对'};
+    const message = document.createElement('div');
+    message.textContent = content.message + ' · ' + (review.model || '默认模型');
+    result.appendChild(message);
+    if (review.figures) {
+      const figures = document.createElement('div');
+      figures.textContent = review.figures;
+      result.appendChild(figures);
+    }
+    for (const [key, title] of [['checks', '初稿内容核对'], ['recheck', '修订副本核对']]) {
+      if (!content[key]?.length) continue;
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      const pending = content[key].filter(c => c.status !== 'pass').length;
+      summary.textContent = title + ' · ' + content[key].length + ' 项，' + pending + ' 项待确认';
+      details.appendChild(summary);
+      details.open = pending > 0 && content.status !== 'revised';
+      for (const item of content[key]) {
+        const row = document.createElement('div');
+        row.textContent = [labels[item.status], item.item, item.evidence].join(' · ');
+        if (item.status !== 'pass') row.style.color = 'var(--amber)';
+        details.appendChild(row);
+      }
+      result.appendChild(details);
+    }
+  }
   for (const [key, title] of [['initial', '初稿'], ['recheck', '修订稿']]) {
     if (!review[key]) continue;
     const details = document.createElement('details');
@@ -1484,8 +1549,7 @@ function applyNoteTask(task, syncFields = true) {
   const o = task.opts || {};
   if (syncFields) {
     $('nPdf').checked = o.export_pdf !== false;
-    $('nReview').checked = o.review_pdf !== false;
-    $('nReview').disabled = !$('nPdf').checked;
+    $('nReview').checked = $('nPdf').checked && o.review_pdf !== false;
     noteState.review = task.progress?.review || {};
     $('nDriver').value = o.driver || 'dsh';
     noteModels.loadModels({model: o.model || '', effort: o.effort || ''});
@@ -3128,10 +3192,13 @@ $('nChapterCustom').addEventListener('input', () => {
 });
 
 $('nPdf').onchange = () => {
-  $('nReview').disabled = !$('nPdf').checked;
+  if (!$('nPdf').checked) $('nReview').checked = false;
   noteModels.updateModelHint();
 };
-$('nReview').onchange = noteModels.updateModelHint;
+$('nReview').onchange = () => {
+  if ($('nReview').checked) $('nPdf').checked = true;
+  noteModels.updateModelHint();
+};
 $('nRun').onclick = noteRun;
 $('nPause').onclick = notePause;
 $('nResume').onclick = noteResume;
@@ -3145,10 +3212,13 @@ $('nCancel').onclick = async () => {
 };
 $('nOpenWork').onclick = () => openNoteTarget('dir');
 
-$('fReview').onchange = reportModels.updateModelHint;
+$('fReview').onchange = () => {
+  if ($('fReview').checked) $('fPdf').checked = true;
+  reportModels.updateModelHint();
+};
 $('btnRun').onclick = runTask;
 $('fPdf').onchange = () => {
-  $('fReview').disabled = !$('fPdf').checked;
+  if (!$('fPdf').checked) $('fReview').checked = false;
   reportModels.updateModelHint();
 };
 $('btnPause').onclick = pauseRun;
