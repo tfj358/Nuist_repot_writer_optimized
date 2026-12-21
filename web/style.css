@@ -1052,3 +1052,8 @@ textarea { resize: vertical; line-height: 1.6; }
   .form-grid { grid-template-columns: 1fr; }
   .run-opts { grid-template-columns: 1fr; }
 }
+
+.model-search { display: flex; gap: 8px; }
+.model-search input { flex: 1; min-width: 0; }
+.run-opts .field { min-width: 0; }
+.run-opts select { max-width: 100%; }

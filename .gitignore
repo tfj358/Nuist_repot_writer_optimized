@@ -2,6 +2,8 @@
 # 内置 pypdf（以及 Python < 3.11 需要的 typing_extensions），
 # 这样没网、没 pip 的机器也能直接解析 PDF；vendor 里的其他内容不提交。
 vendor/*
+!vendor/yaml/
+!vendor/yaml/**
 !vendor/pypdf/
 !vendor/pypdf/**
 !vendor/pypdf-*/

@@ -1,5 +1,6 @@
-# 运行时只需要 pypdf（PDF 抽文字），完整仓库已内置在 vendor\，无需联网安装。
+# pypdf 用于 PDF 抽字，PyYAML 用于 DSH 模型目录，完整仓库已内置在 vendor\，无需联网安装。
 # python-docx 与 Pillow 已随 DSH 自带的 Python runtime 安装，无需重复安装。
 # 只有手动删掉 vendor\ 后才需要按下面的方式补装：
 #   python -m pip install -r requirements.txt --target vendor
 pypdf>=4.0
+PyYAML>=6.0

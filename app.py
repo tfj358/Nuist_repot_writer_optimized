@@ -30,6 +30,8 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 import urllib.request
 
+import drivers
+import workflow
 import pdf_review
 import replay as replay_engine   # 自动复现引擎（同目录 replay.py）
 
@@ -67,6 +69,9 @@ _SKILL_UPDATE_LOCK = threading.Lock()
 TASKS.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_CONFIG = {
+    'codex': '',
+    'workbuddy': '',
+    'default_driver': 'dsh',
     "dsh": r"D:\dsh\resources\runtime\cli\bin\dsh.cmd",
     "python": sys.executable,
     "vendor": "vendor",
@@ -186,6 +191,8 @@ def load_config():
         if not p.is_absolute():
             p = ROOT / p
         CONFIG[key] = str(p)
+    if CONFIG['vendor'] not in sys.path:
+        sys.path.insert(0, CONFIG['vendor'])
     TASKS = Path(CONFIG["work_root"])
     TASKS.mkdir(parents=True, exist_ok=True)
     # 配的路径不存在（或干脆留空）就自动探测一下，别人 clone 下来不用先改两处
@@ -400,6 +407,174 @@ def cleanup_dsh_session(session_id: str, timeout: float = 6.0) -> bool:
         if time.time() >= deadline:
             return False
         time.sleep(0.5)
+
+
+def launchable(path):
+    return bool(path and Path(path).is_file() and Path(path).suffix.lower() in ('.exe', '.cmd', '.bat', '.com'))
+
+
+DRIVER_LABELS = {"codex": "Codex", "dsh": "DSH", "workbuddy": "WorkBuddy"}
+_CODEX_AUTH_CACHE = {}
+
+
+def driver_for(opts: dict | None = None) -> str:
+    # 旧任务、旧客户端不传 driver，保持 DSH；新界面显式传入默认驱动。
+    value = (opts or {}).get("driver", "dsh")
+    if not isinstance(value, str) or value not in DRIVER_LABELS:
+        raise ValueError("执行驱动只能是 codex、dsh 或 workbuddy")
+    return value
+
+
+def find_codex() -> str:
+    configured = str(CONFIG.get("codex") or "").strip().strip('"')
+    if configured:
+        path = Path(os.path.expandvars(os.path.expanduser(configured)))
+        if not path.is_absolute():
+            path = ROOT / path
+        if launchable(path):
+            return str(path)
+    for name in ("codex.exe", "codex.cmd", "codex"):
+        found = shutil.which(name)
+        if found and launchable(found):
+            return found
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    alias = local / "Microsoft/WindowsApps/codex.exe"
+    if launchable(alias):
+        return str(alias)
+    if os.name != "nt":
+        return ""
+    powershell = (Path(os.environ.get("SystemRoot") or "C:/Windows") /
+                  "System32/WindowsPowerShell/v1.0/powershell.exe")
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+             "Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | "
+             "Select-Object -ExpandProperty InstallLocation"],
+            capture_output=True, encoding="utf-8-sig", errors="replace", timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if result.returncode != 0:
+        return ""
+    for location in result.stdout.splitlines():
+        package = Path(location.strip())
+        executable = package / "app/resources/codex.exe"
+        if package.is_absolute() and launchable(executable):
+            return str(executable)
+    return ""
+
+
+def runner_environment(driver: str, perm: str, api_key: str = "") -> dict:
+    # 不把当前桌面会话的管道、会话 ID 或沙箱状态带进独立任务。
+    keep = {"DSH_HOME", "CODEX_HOME", "CODEX_API_KEY"}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DSH_", "CODEX_", "CODEBUDDY_", "WORKBUDDY_")) or k in keep}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    vendor = str(CONFIG.get("vendor") or "")
+    if vendor:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (vendor, env.get("PYTHONPATH"))))
+    if driver == "dsh":
+        env["DSH_PERMISSION_MODE"] = perm
+        if api_key:
+            env["DEEPSEEK_API_KEY"] = api_key
+    if driver == "workbuddy":
+        found = drivers.discover_wb(CONFIG)
+        if found:
+            env.update(found[1])
+    return env
+
+
+def codex_auth_state(executable: str | None = None) -> tuple[str, str]:
+    if executable is None:
+        executable = find_codex()
+    if not executable:
+        return "missing", "未找到 Codex 命令，请安装 Codex 或配置 codex 路径"
+    cached = _CODEX_AUTH_CACHE.get(executable)
+    if cached and time.monotonic() - cached[0] < 30:
+        return cached[1]
+    try:
+        result = subprocess.run([executable, "login", "status"], capture_output=True,
+                                timeout=8, env=runner_environment("codex", "workspace-write"),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode == 0:
+            state = ("account", "使用 Codex 现有登录和模型配置（包括已配置的 Magpie 路由）")
+        else:
+            state = ("missing", "Codex 未登录；请先在终端运行 codex login，或检查现有提供方配置")
+    except (OSError, subprocess.TimeoutExpired):
+        state = ("unknown", "暂时无法确认 Codex 登录状态，启动任务时将再次检查连接")
+    _CODEX_AUTH_CACHE[executable] = (time.monotonic(), state)
+    return state
+
+
+def available_drivers() -> list[dict]:
+    codex = find_codex()
+    mode, note = codex_auth_state(codex)
+    dmode, dnote = dsh_auth_state()
+    if dsh_custom_route():
+        dmode, dnote = "configured", "使用 DSH headless 的自定义模型配置（可包含 Magpie 路由）"
+    wb_available = bool(drivers.discover_wb(CONFIG))
+    return [
+        {"id": "workbuddy", "name": "WorkBuddy", "available": wb_available,
+         "auth": {"mode": "configured", "note": "沿用 WorkBuddy 模型配置，连接状态以任务调用结果为准" if wb_available else "未检测到 WorkBuddy，请在设置中指定安装目录"}},
+        {"id": "codex", "name": "Codex", "available": bool(codex),
+         "auth": {"mode": mode, "note": note}},
+        {"id": "dsh", "name": "DSH", "available": launchable(CONFIG.get("dsh")),
+         "auth": {"mode": dmode, "note": dnote}},
+    ]
+
+
+def dsh_custom_route() -> bool:
+    patch = dsh_home() / "profiles/headless/cordis.patch.yml"
+    try:
+        return "agent-default-model" in patch.read_text("utf-8-sig")
+    except OSError:
+        return False
+
+
+def codex_launch_command(executable: str, task_path: Path, perm: str) -> list[str]:
+    # 标准模式也明确设 never，后台任务不会等待不可见的审批输入。
+    return [executable, "-a", "never", "exec", "--json",
+            "--skip-git-repo-check", "--color", "never", "-s", perm,
+            "-C", str(task_path), "-"]
+
+
+def consume_codex_event(run, line: str):
+    """只将助手消息用于最终回答；工具事件作为进度，不回显原始 JSON。"""
+    try:
+        event = json.loads(line)
+    except (ValueError, TypeError):
+        run.add("stderr", "Codex 非 JSON 输出：" + line)
+        return
+    if not isinstance(event, dict):
+        return
+    kind = event.get("type", "")
+    if kind in ("thread.started", "turn.started"):
+        run.add("stdout", "Codex 会话已启动" if kind == "thread.started" else "Codex 正在处理材料…")
+    elif kind in ("item.started", "item.completed"):
+        item = event.get("item") or {}
+        item_kind = item.get("type")
+        if item_kind == "agent_message" and kind == "item.completed":
+            message = redact_text(str(item.get("text") or ""), run.redact)
+            run.answer = message + "\n"
+            run.add("stdout", message)
+        elif item_kind == "command_execution":
+            if kind == "item.started":
+                run.add("stdout", "Codex 正在执行任务命令")
+            else:
+                run.add("stdout", "命令结束，退出码：" + str(item.get("exit_code")))
+        elif item_kind in ("file_change", "mcp_tool_call", "tool_call"):
+            run.add("stdout", "Codex：" + {"file_change": "更新任务文件", "mcp_tool_call": "调用工具",
+                                         "tool_call": "调用工具"}[item_kind])
+    elif kind in ("error", "turn.failed"):
+        run.event_failed = True
+        error = event.get("error") or event
+        run.add("error", str(error.get("message", "Codex 执行失败") if isinstance(error, dict) else error))
+    elif kind == "turn.completed":
+        usage = event.get('usage') or {}
+        run.add_usage(dict(inputTokens=usage.get('input_tokens'), outputTokens=usage.get('output_tokens')))
+        run.add("stdout", "Codex 本轮执行结束，正在检查报告文件…")
 
 
 PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
@@ -948,6 +1123,13 @@ def parse_color(s) -> tuple | None:
 # ---------------------------------------------------------------- 设置面板
 # 只允许从界面修改下列键；其余键（例如未来新增的）会原样保留在 config.json
 CONFIG_FIELDS = [
+    {'key': 'default_driver', 'label': '实验报告默认驱动', 'type': 'select', 'group': '运行环境',
+     'options': [{'value': key, 'label': label} for key, label in DRIVER_LABELS.items()],
+     'hint': '重新打开页面后生效，历史报告使用任务中保存的选择'},
+    {'key': 'codex', 'label': 'Codex 可执行文件', 'type': 'text', 'group': '运行环境', 'wide': True,
+     'hint': '选择 codex.exe 或 codex.cmd，留空自动探测'},
+    {'key': 'workbuddy', 'label': 'WorkBuddy 安装目录', 'type': 'text', 'group': '运行环境', 'wide': True,
+     'hint': '填写包含 versions 的安装目录，留空自动探测'},
     {"key": "dsh", "label": "dsh 可执行文件", "type": "text", "group": "运行环境", "wide": True,
      "hint": "例如 D:\\dsh\\resources\\runtime\\cli\\bin\\dsh.cmd；留空会自动探测"},
     {"key": "python", "label": "Python 解释器", "type": "text", "group": "运行环境", "wide": True,
@@ -968,7 +1150,7 @@ CONFIG_FIELDS = [
      "min": 60, "max": 86400, "step": 60, "hint": "默认 3600（1 小时）"},
     {"key": "replay_timeout", "label": "自动复现超时（秒）", "type": "number", "group": "任务与超时",
      "min": 30, "max": 86400, "step": 30, "hint": "默认 900（15 分钟）"},
-    {"key": "dsh_permission_mode", "label": "DSH 默认执行权限", "type": "select", "group": "任务与超时",
+    {"key": "dsh_permission_mode", "label": "默认执行权限", "type": "select", "group": "任务与超时",
      "options": [{"value": k, "label": v} for k, v in PERMISSION_LABELS.items()],
      "hint": "标准=只允许写任务目录；完全访问=关闭沙箱和审批（风险高）"},
     {"key": "cleanup_dsh_session", "label": "运行后清理 DSH 会话", "type": "bool", "group": "任务与超时",
@@ -1777,6 +1959,9 @@ class RunState:
         self.exit_code = None
         self.answer = ""
         self.prompt_path = ""
+        self.event_failed = False
+        self.wb_success = False
+        self.wb_text = ''
         self.review_stage = ""
         self.pct = 0                 # 进度条走到过的最大值（只进不退）
         self.redact = []             # 日志脱敏用的个人信息原文
@@ -1828,9 +2013,7 @@ class RunState:
                 self.session_id = sid
                 self.add("app", f"DSH session：{sid}")
         elif typ == "thinking":
-            text = str(ev.get("text") or "").strip()
-            if text:
-                self.add("stderr", text)
+            self.last_output = time.time()
         elif typ == "text":
             text = str(ev.get("text") or "")
             if text:
@@ -2106,7 +2289,7 @@ class Task:
         elif docx:
             pct = 96
             if self.run.exit_code is None:
-                stage = "正文已生成，等待 DSH 收尾"
+                stage = "正文已生成，等待执行器收尾"
             elif export_pdf:
                 stage = "正文已生成，正在导出 PDF"
             else:
@@ -2115,7 +2298,7 @@ class Task:
             pct = 8 + 84 * min(1.0, elapsed / EXPECTED_SECONDS)
             pct = min(92, pct)
             if not self.run.last_output and elapsed < 20:
-                stage = "启动 DSH"
+                stage = "启动 " + DRIVER_LABELS[driver_for(self.opts)]
             elif elapsed < 15:
                 stage = "加载 skill · 读取材料"
             else:
@@ -2188,7 +2371,7 @@ class Task:
             finish_state = "failed"
 
         return [
-            {"key": "start", "label": "启动 DSH",
+            {"key": "start", "label": "启动 " + DRIVER_LABELS[driver_for(self.opts)],
              "state": "done" if (self.run.started or complete) else
                       state_of(False, st == "running")},
             {"key": "write", "label": "读取材料 · 撰写正文",
@@ -4486,6 +4669,7 @@ def report_files(t):
 
 
 def scan_manifest(t):
+    t.scan_images = []
     lines = []
     for entry in [*t.materials, t.template]:
         if not entry or not entry.get('scan_pages'):
@@ -4497,6 +4681,7 @@ def scan_manifest(t):
             pages = pdf_review.render(src, t.work_dir / ('scan-' + uuid.uuid4().hex[:8]))
             for number in entry['scan_pages']:
                 page = pages[number - 1].relative_to(t.path).as_posix()
+                t.scan_images.append(page)
                 lines.append(f'{src.name} 第 {number} 页：{page}')
         except Exception as exc:
             warning = f'{src.name} 渲染失败，请在制作说明中列出未核实的页面。'
@@ -4507,7 +4692,8 @@ def scan_manifest(t):
 
 def finish_report(t, target, opts, env):
     run = t.run
-    report = t.review = dict(file=target.name, pdf=False, status='skipped', message='仅生成 DOCX')
+    report = t.review = dict(file=target.name, pdf=False, driver=driver_for(opts),
+                             model=opts.get('model', ''), effort=opts.get('effort', ''), status='skipped', message='仅生成 DOCX')
 
     def stage(message):
         run.review_stage = message
@@ -4515,8 +4701,15 @@ def finish_report(t, target, opts, env):
         if run.cancel_requested:
             raise InterruptedError
 
-    def ask(workspace, prompt):
+    def ask(workspace, prompt, pages=()):
+        driver = driver_for(opts)
+        model, effort = opts.get('model', ''), opts.get('effort', '')
+        if driver != 'dsh':
+            base = codex_launch_command(find_codex(), workspace, 'read-only') if driver == 'codex' else drivers.discover_wb(CONFIG)[0]
+            command = drivers.command(driver, base, model, effort, workspace)
+            return pdf_review.ask_attached(workspace, prompt, driver, command, env, run, kill_tree, model, pages)
         command, _ = dsh_launch_command(opts.get('api_key', ''))
+        command = drivers.command(driver, command, model, effort, workspace)
         cleanup = cleanup_dsh_session if CONFIG.get('cleanup_dsh_session', True) else lambda sid: None
         return pdf_review.ask_dsh(workspace, prompt, command, dict(env, DSH_PERMISSION_MODE='read-only'),
                                   run, kill_tree, cleanup, timeout=600)
@@ -4530,6 +4723,11 @@ def finish_report(t, target, opts, env):
             raise RuntimeError('PDF 导出失败，已保留 DOCX。' + str(result.get('error', '')))
         report.update(pdf=True, message='已导出 PDF，未启用逐页复核')
         if opts.get('review_pdf', True):
+            if report['model']:
+                models, _ = drivers.catalog(report['driver'], dsh_home())
+                selected = next((item for item in models if item['id'] == report['model']), {})
+                if selected.get('images') is False:
+                    raise ValueError('所选模型不支持图片输入，无法进行逐页复核')
             stage('正在渲染全部 PDF 页面')
             pdf_review.review(target, t.work_dir, ask, stage, export_pdf, report, lambda: run.cancel_requested)
     except InterruptedError:
@@ -4553,10 +4751,28 @@ def start_run(t: Task, opts: dict, resume: bool = False) -> dict:
     with t.start_lock:
         if t.run.state == "running":
             return {"ok": False, "error": "任务已在运行中"}
-        return _start_run(t, opts, resume)
+        try:
+            return _start_run(t, opts, resume)
+        except (ValueError, OSError) as exc:
+            t.run.state = 'failed'
+            return {'ok': False, 'error': str(exc)}
 
 
 def _start_run(t, opts, resume):
+    driver = driver_for(opts) if not t.is_note else 'dsh'
+    label = DRIVER_LABELS[driver]
+    model, effort = ('', '') if t.is_note else drivers.selection(driver, opts, dsh_home())
+    if driver == 'workbuddy' and permission_mode(opts) != 'workspace-write':
+        return {'ok': False, 'error': 'WorkBuddy 仅支持只读材料、宿主排版模式'}
+    if resume and driver != 'dsh':
+        return {'ok': False, 'error': '只有 DSH 支持继续暂停的会话'}
+    if driver == 'workbuddy':
+        wb = drivers.discover_wb(CONFIG)
+        executable = wb[0][0] if wb else ''
+    else:
+        executable = find_codex() if driver == 'codex' else CONFIG['dsh']
+    if not executable or not (Path(executable).is_file() or shutil.which(executable)):
+        return {'ok': False, 'error': f'找不到 {label}，请检查安装位置或切换驱动'}
 
     perm = permission_mode(opts)
     resume_session = ""
@@ -4575,10 +4791,17 @@ def _start_run(t, opts, resume):
             prompt = build_resume_prompt(t, opts, str(paused.get("reason") or "用户手动暂停"))
         prompt_path = t.path / "继续说明.md"
     else:
-        prompt = build_note_prompt(t, opts) if t.is_note else build_prompt(t, opts)
+        if driver in ('codex', 'workbuddy'):
+            course = workflow.choose(COURSES, match_course, t, opts)
+            prompt = workflow.prompt(t, opts, CONFIG, driver, course, out_docx(t, opts), _write_docx_template_outline)
+            prompt += chr(10) + scan_manifest(t)
+        else:
+            prompt = build_note_prompt(t, opts) if t.is_note else build_prompt(t, opts)
         prompt_path = t.path / "任务说明.md"
     if resume and not t.is_note:
         prompt += chr(10) + scan_manifest(t)
+    if not t.is_note and driver != 'workbuddy':
+        prompt += workflow.HOST_FALLBACK
     prompt_path.write_text(prompt, "utf-8")
     t.work_dir.mkdir(parents=True, exist_ok=True)
     if t.is_note:
@@ -4616,40 +4839,22 @@ def _start_run(t, opts, resume):
         t.run.add("app", f"教师模板：{t.template.get('path')}（优先于课程模板）")
     t.run.add("app", f"执行权限：{PERMISSION_LABELS.get(perm, perm)}")
     if perm == "danger-full-access":
-        t.run.add("app", "⚠ 已启用完全访问：DSH 命令沙箱和审批关闭，模型可执行任意本机命令")
+        t.run.add("app", f"⚠ 已启用完全访问：{label} 命令沙箱和审批关闭，模型可执行任意本机命令")
     if resume:
         t.run.add("app", f"继续 DSH 会话：{resume_session}")
-    t.run.add("app", "正在启动 DSH …")
-
-    dsh = CONFIG["dsh"]
-    if not Path(dsh).exists() and not shutil.which(dsh):
-        t.run.state = "failed"
-        t.run.add("error", f"找不到 dsh 命令：{dsh}，请在 config.json 里修改 dsh 路径")
-        return {"ok": False, "error": "dsh 不存在"}
-
-    api_key = str(opts.get("api_key") or "").strip()
-    cmd, auth_note = dsh_launch_command(api_key, resume_session)
-    mode = "api_key" if api_key else dsh_auth_state()[0]
-    t.run.add("app", f"鉴权：{auth_note}")
-    if mode == "missing":
-        t.run.add("error", "未检测到 DSH 登录凭据或 DEEPSEEK_API_KEY；如果 DSH 报 no API key，"
-                           "请先打开 DeepSeek Harness 登录账号，或在界面里填写 DEEPSEEK_API_KEY 后再试")
-    elif mode == "account_stale":
-        t.run.add("error", "DSH 账号凭据不可用（可能是 mock/开发凭据、过期或未完成登录）；"
-                           "请打开 DeepSeek Harness 重新登录，或在界面里填写 DEEPSEEK_API_KEY")
-
-    # 只保留 DSH_HOME，剥掉 DSH_SESSION_ID / DSH_PROFILE / DSH_SHELL 等
-    # 会话级变量：否则子进程会误以为自己是"桌面会话里的嵌套 shell"，
-    # 继承到不属于它的沙箱与会话状态。
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith("DSH_") or k == "DSH_HOME"}
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
+    api_key = str(opts.get('api_key') or '').strip() if driver == 'dsh' else ''
     if api_key:
-        # 只传给本次 DSH 子进程，不落盘、不写日志
-        env["DEEPSEEK_API_KEY"] = api_key
-    # 父进程的 DSH_* 已被过滤掉；这里按本轮选择显式设置
-    env["DSH_PERMISSION_MODE"] = perm
+        t.run.redact.append(api_key)
+    env = runner_environment(driver, perm, api_key)
+    if driver == 'codex':
+        cmd = codex_launch_command(executable, t.path, perm)
+    elif driver == 'workbuddy':
+        cmd = wb[0]
+    else:
+        cmd, auth_note = dsh_launch_command(api_key, resume_session)
+        t.run.add('app', auth_note)
+    cmd = drivers.command(driver, cmd, model, effort, t.work_dir)
+    t.run.add('app', f"{label} · 模型 {model or '默认'} · 思考强度 {effort or '默认'}")
 
     try:
         proc = subprocess.Popen(
@@ -4664,16 +4869,21 @@ def _start_run(t, opts, resume):
         return {"ok": False, "error": str(e)}
 
     t.run.proc = proc
-    t.run.add("app", f"已启动 dsh headless（pid {proc.pid}），把材料交给模型…")
+    t.run.add("app", f"已启动 {label}（pid {proc.pid}），把材料交给模型…")
 
     def feed():
         try:
-            proc.stdin.write(prompt.encode("utf-8"))
-            proc.stdin.close()
+            with proc.stdin:
+                payload = drivers.wb_input(t, prompt, model, t.run) if driver == 'workbuddy' else prompt.encode('utf8')
+                proc.stdin.write(payload)
         except Exception as e:
             t.run.add("error", f"写入提示词失败：{e}")
 
     def emit(name, line):
+        if name == 'stdout' and driver == 'codex':
+            return consume_codex_event(t.run, line)
+        if name == 'stdout' and driver == 'workbuddy':
+            return drivers.wb_event(t.run, line, model)
         if name == "stdout":
             try:
                 ev = json.loads(line)
@@ -4685,21 +4895,13 @@ def _start_run(t, opts, resume):
         else:
             t.run.add(name, line)
 
-    def pump(stream, name, sink):
-        buf = b""
+    def pump(stream, name):
         try:
-            while True:
-                chunk = stream.read(1)
-                if not chunk:
-                    break
-                buf += chunk
-                if chunk in b"\n":
-                    emit(name, decode_bytes(buf))
-                    buf = b""
-            if buf:
-                emit(name, decode_bytes(buf))
-        except Exception:
-            pass
+            for line in stream:
+                emit(name, decode_bytes(line))
+        except Exception as exc:
+            t.run.event_failed = True
+            t.run.add('error', f'读取执行器输出失败：{type(exc).__name__}')
         finally:
             try:
                 stream.close()
@@ -4707,8 +4909,8 @@ def _start_run(t, opts, resume):
                 pass
 
     threading.Thread(target=feed, daemon=True).start()
-    out_thread = threading.Thread(target=pump, args=(proc.stdout, "stdout", None), daemon=True)
-    err_thread = threading.Thread(target=pump, args=(proc.stderr, "stderr", None), daemon=True)
+    out_thread = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
+    err_thread = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
     out_thread.start()
     err_thread.start()
 
@@ -4753,6 +4955,19 @@ def _start_run(t, opts, resume):
             schedule_session_cleanup()
             return
         drain_pumps()
+        if driver == 'workbuddy' and code and drivers.wb_completed(t.run, code):
+            t.run.add('app', 'WorkBuddy 返回成功结果后退出异常，继续校验正文')
+            code = 0
+        if driver == 'workbuddy' and code == 0 and not t.run.cancel_requested:
+            try:
+                if t.run.event_failed or not t.run.wb_success:
+                    raise ValueError('WorkBuddy 未完成本轮生成')
+                workflow.wb_document(t, t.run.wb_text, out_docx(t, opts))
+            except Exception as exc:
+                t.run.add('error', f'WorkBuddy 排版失败：{exc}')
+                code = 1
+        if t.run.event_failed:
+            code = 1
         if t.is_note:
             normalize_note_output(t)
         t.run.exit_code = code
@@ -4770,6 +4985,13 @@ def _start_run(t, opts, resume):
             has_output = note_has_deliverable(t)
         else:
             dm = re.search(r"DONE:\s*(.+?\.docx)", t.run.answer)
+            if code == 0 and t.run.answer.strip().startswith('HOST_DOCX:') and not t.run.cancel_requested:
+                try:
+                    workflow.wb_document(t, t.run.answer.rsplit('HOST_DOCX:', 1)[1], out_docx(t, opts))
+                    t.run.add('app', '已使用结构化正文完成本地排版')
+                except Exception as exc:
+                    code = 1
+                    t.run.add('error', f'本地排版失败：{exc}')
             current = report_files(t)
             changed = [path for path in current if current[path] != previous.get(path)]
             if resume and dm and not changed:
@@ -4785,7 +5007,7 @@ def _start_run(t, opts, resume):
             if not t.run.session_id:
                 t.run.state = "failed"
                 t.paused = None
-                t.run.add("error", "暂停失败：DSH 会话尚未建立，无法继续")
+                t.run.add("error", f"{label} 无法继续当前会话，请处理后重新生成：{reason}")
                 save_run_log(t)
                 t.last_usage = dict(t.run.usage)
                 t.save()
@@ -4837,7 +5059,7 @@ def _start_run(t, opts, resume):
         else:
             t.run.state = "failed"
             t.paused = None
-            t.run.add("error", f"DSH 退出码 {code}，未确认产出"
+            t.run.add("error", f"{label} 退出码 {code}，未确认产出"
                                + ("复习笔记 Markdown" if t.is_note else "DOCX"))
             lines, _ = t.run.snapshot(0)
             auth_errors = ("no api key", "missing_credential",
@@ -4979,12 +5201,21 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p, q = unquote(u.path), parse_qs(u.query)
 
+        if p == '/api/models':
+            driver = (q.get('driver') or ['dsh'])[0]
+            if driver not in DRIVER_LABELS:
+                return self._err('未知执行驱动')
+            rows, note = drivers.catalog(driver, dsh_home())
+            return self._json(dict(ok=True, models=rows, note=note))
+
         if p == "/api/bootstrap":
             courses = [{"key": c["key"], "name": c["name"]} for c in COURSES]
             auth_mode, auth_note = dsh_auth_state()
             return self._json({
                 "ok": True,
                 "auth": {"mode": auth_mode, "note": auth_note},
+                "drivers": available_drivers(),
+                "default_driver": CONFIG.get('default_driver', 'dsh'),
                 "dsh_permission_mode": permission_mode(),
                 "cover_history": load_cover_history(),
                 "courses": courses,
@@ -5442,7 +5673,13 @@ class Handler(BaseHTTPRequestHandler):
             if not opts["outname"]:
                 opts.pop("outname", None)
             # 记住本轮选项，历史任务里能还原
+            try:
+                driver = driver_for(opts)
+                model, effort = drivers.selection(driver, opts, dsh_home())
+            except ValueError as exc:
+                return self._err(str(exc))
             t.opts = {
+                'driver': driver, 'model': model, 'effort': effort,
                 "outname": opts.get("outname") or "",
                 "export_pdf": bool(opts.get("export_pdf", True)),
                 "review_pdf": bool(opts.get("review_pdf", True)),
@@ -5500,6 +5737,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(start_run(t, opts, resume=True))
             if not opts.get("permission_mode"):
                 opts["permission_mode"] = (t.opts or {}).get("permission_mode") or permission_mode()
+            if opts.get('driver', 'dsh') != 'dsh':
+                return self._err('继续原会话需要使用 DSH')
+            for key in ('model', 'effort'):
+                opts.setdefault(key, t.opts.get(key, ''))
             opts.setdefault("review_pdf", t.opts.get("review_pdf", True))
             if "export_pdf" not in opts:
                 opts["export_pdf"] = (t.opts or {}).get("export_pdf", True)
@@ -5510,7 +5751,13 @@ class Handler(BaseHTTPRequestHandler):
             opts["outname"] = clean_outname(opts.get("outname") or (t.opts or {}).get("outname") or "")
             if not opts["outname"]:
                 opts.pop("outname", None)
+            try:
+                driver = driver_for(opts)
+                model, effort = drivers.selection(driver, opts, dsh_home())
+            except ValueError as exc:
+                return self._err(str(exc))
             t.opts = {
+                'driver': driver, 'model': model, 'effort': effort,
                 "outname": opts.get("outname") or "",
                 "export_pdf": bool(opts.get("export_pdf", True)),
                 "review_pdf": bool(opts.get("review_pdf", True)),

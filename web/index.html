@@ -170,7 +170,7 @@
 
       <div class="paste-wrap">
         <textarea id="pasteText" rows="4"
-          placeholder="也可以直接粘贴实验要求 / 操作步骤 / 命令输出；支持 Ctrl+V 粘贴截图或文件（会和材料一起交给 DSH）"></textarea>
+          placeholder="也可以直接粘贴实验要求 / 操作步骤 / 命令输出；支持 Ctrl+V 粘贴截图或文件（会和材料一起交给所选模型）"></textarea>
       </div>
       <ul class="mats" id="matList"></ul>
       <div class="warn-line" id="matWarn" hidden></div>
@@ -293,20 +293,31 @@ kill              # 关闭启动的软件"></textarea>
       </div>
 
       <div class="run-opts">
-        <label class="field">
+        <label class="field wide">
+          <span>执行驱动</span>
+          <select id="fDriver">
+            <option value="codex">Codex</option>
+            <option value="dsh">DeepSeek Harness</option>
+            <option value="workbuddy">WorkBuddy</option>
+          </select>
+        </label>
+        <label class="field wide"><span>查找模型</span><div class="model-search"><input id="modelSearch" placeholder="搜索模型或渠道"><button type="button" class="btn ghost" id="refreshModels">刷新</button></div></label>
+        <label class="field wide"><span>模型</span><select id="fModel"><option value="">沿用执行器默认设置</option></select><span class="muted small" id="modelHint"></span></label>
+        <label class="field wide"><span>思考强度</span><select id="fEffort"><option value="">默认</option></select></label>
+        <label class="field wide">
           <span>课程资源</span>
           <select id="fCourseKey">
             <option value="auto">自动识别（按课程名 + 实验名）</option>
             <option value="none">未登记课程（通用理工科）</option>
           </select>
         </label>
-        <label class="field">
+        <div class="field wide">
           <span>输出</span>
           <label class="chk"><input type="checkbox" id="fPdf" checked> 同时导出 PDF</label>
           <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
-        </label>
+        </div>
         <label class="field wide">
-          <span>DSH 执行权限</span>
+          <span>执行权限</span>
           <select id="fPermission">
             <option value="workspace-write">标准（仅任务目录，推荐）</option>
             <option value="danger-full-access">完全访问（允许 MATLAB 等外部程序）</option>
@@ -316,7 +327,7 @@ kill              # 关闭启动的软件"></textarea>
           <span>输出文件名（可选，不填就由 AI 自己起名）</span>
           <input id="fOutName" placeholder="例：信息安全技术与实践_第11章_实验报告（不用写 .docx）">
         </label>
-        <label class="field wide">
+        <label class="field wide" id="dshKeyField">
           <span>DSH API Key（可选；没有登录 DSH 账号时填写）</span>
           <input id="fApiKey" type="password" autocomplete="new-password"
                  placeholder="sk-… 只传给本次 DSH 进程，不写入磁盘或日志">
@@ -334,7 +345,7 @@ kill              # 关闭启动的软件"></textarea>
         <button class="btn primary big" id="btnRun">🚀 开始写报告</button>
         <button class="btn ghost" id="btnPause" hidden>暂停</button>
         <button class="btn danger" id="btnCancel" hidden>中止</button>
-        <span class="muted" id="runHint">会先打开 DSH 会话，把封面 + 材料清单丢进去</span>
+        <span class="muted" id="runHint">使用所选驱动读取材料并撰写报告</span>
       </div>
 
       <div class="progress" id="progress" hidden role="progressbar"

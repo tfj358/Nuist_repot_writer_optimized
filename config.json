@@ -1,4 +1,7 @@
 {
+  "default_driver": "dsh",
+  "codex": "",
+  "workbuddy": "",
   "dsh": "",
   "python": "%USERPROFILE%\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\python.exe",
   "vendor": "vendor",

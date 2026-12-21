@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id);
 
 const state = {
+  drivers: [], models: [], modelSeq: 0, loading: false, defaultDriver: 'dsh',
   mode: 'report',              // report | notes
   taskId: null,
   materials: [],
@@ -71,33 +72,52 @@ function switchMode(mode) {
   }
 }
 
+function driverLabel() {
+  return {codex:'Codex',dsh:'DeepSeek Harness',workbuddy:'WorkBuddy'}[$('fDriver').value] || '';
+}
+
+function updateDriverUI() {
+  $('dshKeyField').hidden = $('fDriver').value !== 'dsh';
+  const wb = $('fDriver').value === 'workbuddy';
+  $('fPermission').disabled = wb;
+  $('fPermission').options[0].textContent=wb?'只读材料，由软件生成 Word':'标准（仅任务目录，推荐）';
+  if (wb) $('fPermission').value = 'workspace-write';
+  refreshAuthLine();
+  updatePermWarn();
+  if (!state.running) {
+    $('runHint').textContent = `会启动 ${driverLabel()}，读取 skill 和实验材料`;
+  }
+  $('footInfo').textContent = `${driverLabel()} · nuist-stem-lab-report · 模型可按任务选择`;
+}
+
 function updatePermWarn() {
   const danger = $('fPermission').value === 'danger-full-access';
   const el = $('permWarn');
   el.hidden = !danger;
   if (danger) {
-    el.textContent = '⚠ 完全访问会关闭 DSH 的命令沙箱和审批，模型可以执行任意本机命令（包括 MATLAB）。仅在你信任当前任务时使用。';
+    el.textContent = '⚠ 完全访问会关闭所选驱动的命令沙箱和审批，模型可以执行任意本机命令（包括 MATLAB）。仅在你信任当前任务时使用。';
   }
 }
 
 function refreshAuthLine() {
   const el = $('authLine');
   const key = $('fApiKey').value.trim();
-  if (key) {
+  if (key && $('fDriver').value === 'dsh') {
     el.hidden = false;
     el.className = 'auth-line ok';
     el.textContent = '将使用本次填写的 DEEPSEEK_API_KEY（只传给本次 DSH 进程，不保存）';
     return;
   }
-  const auth = state.auth;
+  const selected = state.drivers.find((d) => d.id === $('fDriver').value);
+  const auth = selected?.auth || ($('fDriver').value === 'dsh' ? state.auth : null);
   if (!auth) { el.hidden = true; return; }
   el.hidden = false;
-  if (auth.mode === 'missing' || auth.mode === 'account_stale') {
+  if (selected?.available === false || auth.mode === 'missing' || auth.mode === 'account_stale') {
     el.className = 'auth-line bad';
-    el.textContent = `⚠ ${auth.note || 'DSH 未完成鉴权'}。请打开 DeepSeek Harness 重新登录，或在上方填写 API Key。`;
+    el.textContent = `⚠ ${auth.note || `${driverLabel()} 未就绪`}`;
   } else {
     el.className = 'auth-line ok';
-    el.textContent = `DSH 鉴权：${auth.note || '已就绪'}`;
+    el.textContent = `${driverLabel()}：${auth.note || '已就绪'}`;
   }
 }
 
@@ -475,7 +495,7 @@ async function removeMat(path) {
   } catch (e) { toast(e.message); }
 }
 
-function applyTask(task) {
+function applyTask(task, restore = false) {
   state.taskId = task.id;
   state.materials = task.materials || [];
   state.template = task.template || null;
@@ -490,6 +510,12 @@ function applyTask(task) {
   $('fReview').disabled = !$('fPdf').checked;
   if (o.course_key) $('fCourseKey').value = o.course_key;
   if (o.permission_mode) $('fPermission').value = o.permission_mode;
+  if (restore) {
+    $('fDriver').value = o.driver || 'dsh';
+    loadModels({model: o.model || '', effort: o.effort || ''});
+  }
+  updateDriverUI();
+  updateModelHint();
   updatePermWarn();
   if (o.extra) $('fExtra').value = o.extra;
   if (task.cover) {
@@ -530,6 +556,7 @@ async function replayLog(task) {
     runState = d.state || runState;
     pauseReason = d.pause_reason || pauseReason;
     state.logSeq = d.total || 0;
+    if (state.taskId !== task.id) return;
     if (d.usage) setUsage(d.usage);
     if (d.progress && (d.state === 'running' || d.progress.pct > 0)) setProgress(d.progress);
     if (lines.length) {
@@ -550,6 +577,17 @@ async function replayLog(task) {
     } catch (e) { /* 忽略 */ }
   }
 
+  if (state.taskId !== task.id) return;
+  if (runState === 'running') {
+    state.running = true;
+    $('btnRun').disabled = true;
+    $('fDriver').disabled = true;
+    lockModelControls(true);
+    $('btnCancel').hidden = false;
+    pollLog();
+    return;
+  }
+  state.running = false;
   const files = task.files || [];
   if (runState === 'paused') {
     resetRunUI('paused', '已暂停');
@@ -557,6 +595,8 @@ async function replayLog(task) {
   } else if (files.length) {
     showResult(files, task.progress?.review);
     resetRunUI('done', '已完成');
+  } else {
+    resetRunUI('idle', '未开始');
   }
 }
 
@@ -658,6 +698,7 @@ async function removeTemplate() {
 
 /* ---------------- 运行 ---------------- */
 async function runTask() {
+  if (state.loading) return toast('模型列表正在加载，请稍后重试');
   if (state.running) return;
   if (rstate.running) return toast('自动复现进行中，等复现结束再开始写报告');
   if (noteState.running) return toast('复习笔记正在生成中，等它结束再开始写报告');
@@ -675,7 +716,7 @@ async function runTask() {
   state.pasteAtRun = paste;
   const permission = $('fPermission').value;
   if (permission === 'danger-full-access' &&
-      !confirm('完全访问会关闭 DSH 的命令沙箱和审批，模型可以执行任意本机命令（包括 MATLAB）。\n\n确定要使用完全访问吗？')) {
+      !confirm('完全访问会关闭所选驱动的命令沙箱和审批，模型可以执行任意本机命令（包括 MATLAB）。\n\n确定要使用完全访问吗？')) {
     return;
   }
 
@@ -687,12 +728,12 @@ async function runTask() {
   const wantPdf = $('fPdf').checked;
   setProgress({
     pct: 2,
-    stage: '启动 DSH',
+    stage: '启动 ' + driverLabel(),
     state: 'running',
     elapsed: 0,
     complete: false,
     steps: [
-      { key: 'start', label: '启动 DSH', state: 'active' },
+      { key: 'start', label: '启动 ' + driverLabel(), state: 'active' },
       { key: 'write', label: '读取材料 · 撰写正文', state: 'pending' },
       { key: 'docx', label: '生成 DOCX', state: 'pending' },
       { key: 'pdf', label: wantPdf ? '导出 PDF' : 'PDF（未勾选）', state: wantPdf ? 'pending' : 'skipped' },
@@ -702,11 +743,14 @@ async function runTask() {
   state.logSeq = 0;
   setState('running', '写作中…');
   $('logState').textContent = '启动中…';
+  rememberModel();
+  $('fDriver').disabled = true;
+  lockModelControls(true);
   $('btnRun').disabled = true;
   $('btnCancel').hidden = false;
-  $('btnPause').hidden = false;
+  $('btnPause').hidden = $('fDriver').value !== 'dsh';
   $('btnPause').disabled = false;
-  $('runHint').textContent = 'DSH 正在读材料、写正文，可能要几分钟到十几分钟';
+  $('runHint').textContent = driverLabel() + ' 正在读取材料并撰写报告';
 
   try {
     await api(`/api/task/${state.taskId}/run`, {
@@ -718,7 +762,9 @@ async function runTask() {
         review_pdf: $('fReview').checked,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
-        api_key: $('fApiKey').value.trim(),
+        driver: $('fDriver').value,
+        ...modelSelection(),
+        api_key: $('fDriver').value === 'dsh' ? $('fApiKey').value.trim() : '',
         paste_text: paste,
         extra: $('fExtra').value.trim(),
       }),
@@ -745,6 +791,7 @@ async function pauseRun() {
 }
 
 async function resumeTask() {
+  if (state.loading) return toast('模型列表正在加载，请稍后重试');
   if (!state.taskId) return;
   const permission = $('fPermission').value;
   if (permission === 'danger-full-access' &&
@@ -753,9 +800,12 @@ async function resumeTask() {
   }
   $('pauseBox').hidden = true;
   $('result').hidden = true;
+  rememberModel();
+  $('fDriver').disabled = true;
+  lockModelControls(true);
   $('btnRun').disabled = true;
   $('btnCancel').hidden = false;
-  $('btnPause').hidden = false;
+  $('btnPause').hidden = $('fDriver').value !== 'dsh';
   $('btnPause').disabled = false;
   $('logState').textContent = '继续中…';
   setState('running', '继续中…');
@@ -788,7 +838,9 @@ async function resumeTask() {
         review_pdf: $('fReview').checked,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
-        api_key: $('fApiKey').value.trim(),
+        driver: $('fDriver').value,
+        ...modelSelection(),
+        api_key: $('fDriver').value === 'dsh' ? $('fApiKey').value.trim() : '',
         paste_text: newPaste,
         extra: $('fExtra').value.trim(),
       }),
@@ -974,6 +1026,8 @@ function resetProgress() {
 function resetRunUI(pill, text) {
   setState(pill, text);
   $('btnRun').disabled = pill === 'paused';
+  $('fDriver').disabled = pill === 'paused';
+  lockModelControls(state.loading);
   $('btnCancel').hidden = true;
   $('btnPause').hidden = true;
   $('btnPause').disabled = false;
@@ -984,7 +1038,7 @@ function resetRunUI(pill, text) {
   } else if (pill === 'paused') {
     $('runHint').textContent = '已暂停；补充材料或完成操作后，点「继续写报告」';
   } else {
-    $('runHint').textContent = '会先打开 DSH 会话，把封面 + 材料清单丢进去';
+    $('runHint').textContent = '使用所选驱动读取材料并撰写报告';
   }
 }
 
@@ -2431,7 +2485,7 @@ function applyConfigResponse(d) {
   }
   if (changed.has('python') && eff.python) {
     const py = String(eff.python).split(/[\\/]/).pop();
-    $('footInfo').textContent = `DSH · nuist-stem-lab-report · ${py}`;
+    $('footInfo').textContent = `${driverLabel()} · nuist-stem-lab-report · ${py}`;
     $('nFootInfo').textContent = `DSH · exam-cram-notes · ${py}`;
   }
   if (changed.has('dsh_permission_mode')) {
@@ -2526,7 +2580,7 @@ async function openHistory() {
         switchMode('report');
         writeInfo(full.task.info);
         state.taskId = null;
-        applyTask(full.task);
+        applyTask(full.task, true);
         refreshPreview();
         $('modal').hidden = true;
         toast('已载入历史任务');
@@ -2559,6 +2613,9 @@ async function removeTask(t, row) {
 
 /* 当前任务被删掉后，把界面恢复成刚打开的样子 */
 function blankTask() {
+  $('fDriver').value = state.defaultDriver;
+  updateDriverUI();
+  loadModels();
   state.taskId = null;
   state.materials = [];
   state.template = null;
@@ -2636,6 +2693,14 @@ async function boot() {
   try {
     const data = await api('/api/bootstrap');
     state.auth = data.auth || null;
+    state.drivers = data.drivers || [];
+    const available = state.drivers.filter(d => d.available);
+    state.defaultDriver = available.find(d => d.id === data.default_driver)?.id || available[0]?.id || 'dsh';
+    $('fDriver').value = state.defaultDriver;
+    for (const option of $('fDriver').options) {
+      if (!available.some(d => d.id === option.value)) option.textContent += '（未检测到）';
+    }
+    loadModels();
     refreshAuthLine();
     const perm = data.dsh_permission_mode;
     if (perm && [...$('fPermission').options].some((o) => o.value === perm)) {
@@ -2664,8 +2729,7 @@ async function boot() {
       o.textContent = c.name;
       sel.appendChild(o);
     }
-    $('footInfo').textContent =
-      `DSH · nuist-stem-lab-report · ${data.python.split('\\').pop()}`;
+    updateDriverUI();
 
     noteState.skillRoot = data.note_skill_root || '';
     noteState.skillOk = !!data.note_skill_ok;
@@ -2895,8 +2959,124 @@ $('nCancel').onclick = async () => {
 };
 $('nOpenWork').onclick = () => openNoteTarget('dir');
 
+function modelPreferenceKey() {
+  return 'reportwriter.' + $('fDriver').value;
+}
+
+function savedModel() {
+  try {
+    return JSON.parse(localStorage.getItem(modelPreferenceKey()) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+function modelSelection() {
+  return { model: $('fModel').value, effort: $('fEffort').value };
+}
+
+function rememberModel() {
+  try {
+    localStorage.setItem(modelPreferenceKey(), JSON.stringify(modelSelection()));
+  } catch {
+    // 浏览器禁用存储时，本次选择仍然有效。
+  }
+}
+
+function lockModelControls(locked) {
+  for (const id of ['fModel', 'fEffort', 'modelSearch', 'refreshModels']) {
+    $(id).disabled = locked;
+  }
+}
+
+async function loadModels(selection = savedModel()) {
+  const seq = ++state.modelSeq;
+  state.loading = true;
+  $('fModel').replaceChildren(new Option('加载中…', ''));
+  $('fEffort').replaceChildren(new Option('默认', ''));
+  lockModelControls(true);
+  try {
+    const data = await api('/api/models?driver=' + encodeURIComponent($('fDriver').value));
+    if (seq !== state.modelSeq) return;
+    state.models = data.models;
+    $('modelSearch').value = '';
+    populateModels(selection.model || '');
+    renderEfforts(selection.effort);
+    if (selection.model && $('fModel').value !== selection.model) {
+      toast('原模型已不在目录中，已恢复默认设置');
+    } else if (selection.effort && $('fEffort').value !== selection.effort) {
+      toast('所选模型已不支持原思考强度，已恢复默认档位');
+    }
+    $('modelHint').dataset.note = data.note || '';
+    updateModelHint();
+  } catch (error) {
+    if (seq !== state.modelSeq) return;
+    $('fModel').replaceChildren(new Option('沿用执行器默认设置', ''));
+    state.models = [];
+    $('modelHint').textContent = error.message;
+  } finally {
+    if (seq === state.modelSeq) {
+      state.loading = false;
+      lockModelControls(state.running || ($('btnRun').disabled && $('pauseBox').hidden));
+    }
+  }
+}
+
+function populateModels(selected = $('fModel').value) {
+  const query = $('modelSearch').value.trim().toLowerCase();
+  const options = [new Option('沿用执行器默认设置', '')];
+  for (const model of state.models) {
+    const name = model.name + ' · ' + model.id;
+    if (model.id === selected || name.toLowerCase().includes(query)) {
+      options.push(new Option(name, model.id));
+    }
+  }
+  $('fModel').replaceChildren(...options);
+  $('fModel').value = state.models.some(m => m.id === selected) ? selected : '';
+}
+
+function renderEfforts(value = '') {
+  const model = state.models.find(m => m.id === $('fModel').value);
+  const labels = {off:'关闭', none:'关闭', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'最高', ultra:'Ultra'};
+  const levels = model?.efforts || [];
+  const options = levels.map(level => new Option(labels[level] + ' · ' + level, level));
+  $('fEffort').replaceChildren(new Option('沿用默认设置', ''), ...options);
+  $('fEffort').value = levels.includes(value) ? value : '';
+}
+
+function updateModelHint() {
+  const model = state.models.find(m => m.id === $('fModel').value);
+  const hint = $('modelHint');
+  const reviewing = $('fPdf').checked && $('fReview').checked;
+  const pics = state.materials.some(m => m.kind === '图片' || m.images?.length || m.scan_pages?.length);
+  hint.style.color = (pics || reviewing) && model?.images === false ? 'var(--red)' : '';
+  if (!model) {
+    hint.textContent = hint.dataset.note || '使用当前执行器的模型、渠道与思考设置';
+  } else if (model.images === false) {
+    hint.textContent = '不支持图片理解，实验截图、扫描件及 PDF 逐页复核需要视觉模型';
+  } else {
+    hint.textContent = model.images ? '支持图片理解' : '图片理解能力未知';
+  }
+}
+
+$('modelSearch').oninput = () => populateModels();
+$('refreshModels').onclick = () => loadModels(modelSelection());
+$('fModel').onchange = () => {
+  renderEfforts();
+  updateModelHint();
+  rememberModel();
+};
+$('fEffort').onchange = rememberModel;
+$('fReview').onchange = updateModelHint;
+$('fDriver').onchange = () => {
+  updateDriverUI();
+  loadModels();
+};
 $('btnRun').onclick = runTask;
-$('fPdf').onchange = () => { $('fReview').disabled = !$('fPdf').checked; };
+$('fPdf').onchange = () => {
+  $('fReview').disabled = !$('fPdf').checked;
+  updateModelHint();
+};
 $('btnPause').onclick = pauseRun;
 $('btnResume').onclick = resumeTask;
 $('btnEndPaused').onclick = endPaused;

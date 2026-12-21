@@ -33,7 +33,7 @@ class ReviewTests(unittest.TestCase):
             self.assertTrue(mask_cover)
             return [folder / f'page-{i:04}.png' for i in range(1, 4 if pdf == self.pdf else 3)]
 
-        def ask(folder, prompt):
+        def ask(folder, prompt, pages):
             values = {'page-0001.png': 'PASS', 'page-0002.png': result}
             if folder.name == 'initial':
                 values.update({'page-0002.png': problem, 'page-0003.png': 'PASS'})
