@@ -869,8 +869,8 @@ textarea { resize: vertical; line-height: 1.6; }
 }
 .result-title { font-size: 13.5px; color: var(--green); font-weight: 600; margin-bottom: 10px; }
 .result-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-#reviewResult { margin-bottom: 12px; line-height: 1.7; overflow-wrap: anywhere; }
-#reviewResult summary { cursor: pointer; font-weight: 600; }
+:is(#reviewResult, #nReviewResult) { margin-bottom: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+:is(#reviewResult, #nReviewResult) summary { cursor: pointer; font-weight: 600; }
 
 /* ---------------- 预览 ---------------- */
 .preview-card {

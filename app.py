@@ -2425,6 +2425,8 @@ class Task:
             pct, stage = self.run.pct, "已中止"
         elif st == "failed":
             pct, stage = self.run.pct, "生成失败"
+        elif st == 'running' and self.run.review_stage:
+            pct, stage = 98, self.run.review_stage
         elif has_output:
             pct = 55 + min(38, len(chapters) * 3 + (6 if analysis else 0)
                            + (5 if appendix else 0))
@@ -2478,7 +2480,8 @@ class Task:
         return {
             "pct": pct, "stage": stage, "state": st,
             "elapsed": int(elapsed), "complete": complete,
-            "export_pdf": False, "steps": steps,
+            'export_pdf': self.opts.get('export_pdf', False), 'steps': steps,
+            'review': self.review, 'reviewing': bool(st == 'running' and self.run.review_stage),
             "chapters": len(chapters), "files": len(mds),
         }
 
@@ -2489,7 +2492,7 @@ class Task:
             return out
         try:
             for f in sorted(self.out_dir.rglob("*")):
-                if not f.is_file() or f.name.startswith("~$"):
+                if not f.is_file() or f.name.startswith(("~$", ".")):
                     continue
                 if f.suffix.lower() not in {".md", ".png", ".jpg", ".jpeg",
                                             ".py", ".csv", ".docx", ".pdf"}:
@@ -3846,7 +3849,6 @@ def _latex_to_text(s: str) -> str:
     s = re.sub(
         r"\\(?:text|mathrm|mathbf|mathcal|mathbb|operatorname|vec|hat|bar|"
         r"overline|underline|widehat|widetilde)\{([^{}]*)\}", r"\1", s)
-    s = re.sub(r"\\([a-zA-Z]+)", lambda m: MATH_SYMBOLS.get(m.group(1), m.group(1)), s)
 
     def sup(m):
         x = m.group(1)
@@ -3858,6 +3860,10 @@ def _latex_to_text(s: str) -> str:
 
     s = re.sub(r"\^\{([^{}]*)\}", sup, s)
     s = re.sub(r"_\{([^{}]*)\}", sub, s)
+    # Fractions can contain units or powers whose braces were removed above.
+    for _ in range(3):
+        s = re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\([a-zA-Z]+)", lambda m: MATH_SYMBOLS.get(m.group(1), m.group(1)), s)
     s = re.sub(r"\^(\w)", lambda m: SUP_MAP.get(m.group(1), "^" + m.group(1)), s)
     s = re.sub(r"_(\w)", lambda m: SUB_MAP.get(m.group(1), "_" + m.group(1)), s)
     s = s.replace("\\\\", "\n").replace("\\,", " ").replace("\\;", " ")
@@ -3888,7 +3894,7 @@ def _set_run_font(run, name: str, size: float | None = None,
     rfonts.set(qn("w:hAnsi"), name)
 
 
-MD_INLINE_RE = re.compile(r"(\*\*.+?\*\*|`[^`\n]+`|\$[^$\n]+\$|\*[^*\n]+\*)")
+MD_INLINE_RE = re.compile(r"(\*\*.+?\*\*|`[^`\n]+`|\$[^$\n]+\$|\\\(.+?\\\)|\*[^*\n]+\*)")
 
 
 def _add_plain_run(par, text: str, bold=False, italic=False, size=None):
@@ -3914,8 +3920,8 @@ def _add_md_inline(par, text: str, bold=False, italic=False, size=None):
         elif tok.startswith("`"):
             r = par.add_run(tok[1:-1])
             _set_run_font(r, "Consolas", 9.5, bold=bold)
-        elif tok.startswith("$"):
-            r = par.add_run(_latex_to_text(tok[1:-1]))
+        elif tok.startswith(("$", r"\(")):
+            r = par.add_run(_latex_to_text(tok[1:-1] if tok.startswith("$") else tok[2:-2]))
             _set_run_font(r, "Cambria Math", size or 11, bold=bold)
         elif tok.startswith("*"):
             _add_md_inline(par, tok[1:-1], bold=bold, italic=True, size=size)
@@ -4033,20 +4039,14 @@ def _note_md_to_docx(doc, text: str, base_dir: Path, note_dir: Path):
                 _set_run_font(r, "Consolas", 9)
             continue
 
-        if stripped.startswith("$$"):
+        if stripped.startswith(("$$", r"\[")):
             flush()
+            end = "$$" if stripped.startswith("$$") else r"\]"
             parts = [stripped[2:]]
-            if stripped[2:].count("$$") or stripped[2:].rstrip().endswith("$$"):
-                content = stripped[2:].split("$$", 1)[0]
-                parts = [content]
-            else:
+            while end not in parts[-1] and i + 1 < len(lines):
                 i += 1
-                while i < len(lines) and "$$" not in lines[i]:
-                    parts.append(lines[i])
-                    i += 1
-                if i < len(lines):
-                    parts.append(lines[i].split("$$", 1)[0])
-                    i += 1
+                parts.append(lines[i])
+            parts[-1] = parts[-1].split(end, 1)[0]
             p = doc.add_paragraph()
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
             r = p.add_run(_latex_to_text("\n".join(parts)))
@@ -4249,15 +4249,26 @@ def build_note_docx(t: Task, sources: list) -> Path:
         p.paragraph_format.left_indent = Cm(0.3)
         r = p.add_run(_note_first_heading(src))
         _set_run_font(r, "宋体", 11)
-    doc.add_page_break()
 
-    for idx, src in enumerate(sources):
-        if idx:
-            doc.add_page_break()
+    # A standalone break can spill onto a blank page after a full chapter.
+    from docx.text.paragraph import Paragraph
+    for src in sources:
+        previous = doc.element.body.sectPr.getprevious()
         _note_md_to_docx(doc, read_text_any(src), src.parent, t.note_dir)
+        first = previous.getnext()
+        if first.tag == qn('w:p'):
+            Paragraph(first, doc).paragraph_format.page_break_before = True
+        elif first.tag == qn('w:tbl'):
+            for cell in first.xpath('./w:tr[1]/w:tc/w:p[1]'):
+                Paragraph(cell, doc).paragraph_format.page_break_before = True
 
     out = t.out_dir / "复习笔记整合版.docx"
-    doc.save(str(out))
+    temporary = t.work_dir / f'{uuid.uuid4().hex}.docx'
+    try:
+        doc.save(str(temporary))
+        temporary.replace(out)
+    finally:
+        temporary.unlink(missing_ok=True)
     return out
 
 
@@ -4701,8 +4712,20 @@ def scan_manifest(t):
     return chr(10).join(lines)
 
 
+def note_source_version(t, sources):
+    # Reuse an accepted layout only while the cover, Markdown and figures still match.
+    digest = hashlib.sha256(json.dumps(t.info, sort_keys=True).encode())
+    images = sorted(p for p in t.note_dir.rglob('*') if p.is_file() and
+                    p.suffix.lower() in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp'})
+    for path in [*sources, *images]:
+        digest.update(path.relative_to(t.note_dir).as_posix().encode())
+        digest.update(pdf_review.file_version(path))
+    return digest.hexdigest()
+
+
 def finish_report(t, target, opts, env):
     run = t.run
+    previous = t.review
     report = t.review = dict(file=target.name, pdf=False, driver=driver_for(opts),
                              model=opts.get('model', ''), effort=opts.get('effort', ''), status='skipped', message='仅生成 DOCX')
 
@@ -4726,6 +4749,20 @@ def finish_report(t, target, opts, env):
                                   run, kill_tree, cleanup, timeout=600)
 
     try:
+        if t.is_note:
+            stage('正在整合考试分析、章节和附录')
+            sources = note_export_sources(t)
+            if not sources:
+                raise ValueError('缺少可整合的 Markdown 笔记')
+            version = note_source_version(t, sources)
+            reuse = (previous.get('sources') == version and target.is_file()
+                     and previous.get('docx_hash') == pdf_review.file_version(target).hex())
+            if not reuse:
+                build_note_docx(t, sources)
+            elif not opts.get('export_pdf'):
+                report = t.review = previous.copy()
+                return
+            report.update(sources=version, docx_hash=pdf_review.file_version(target).hex())
         if not opts.get('export_pdf', True):
             return
         stage('正在用本机 Word 导出 PDF')
@@ -4740,7 +4777,10 @@ def finish_report(t, target, opts, env):
                 if selected.get('images') is False:
                     raise ValueError('所选模型不支持图片输入，无法进行逐页复核')
             stage('正在渲染全部 PDF 页面')
-            pdf_review.review(target, t.work_dir, ask, stage, export_pdf, report, lambda: run.cancel_requested)
+            pdf_review.review(target, t.work_dir, ask, stage, export_pdf, report,
+                              lambda: run.cancel_requested, notes=t.is_note)
+            if t.is_note and report['status'] == 'revised':
+                report['docx_hash'] = pdf_review.file_version(target).hex()
     except InterruptedError:
         report.update(status='canceled', message='已中止复核')
     except Exception as exc:
@@ -4756,6 +4796,57 @@ def finish_report(t, target, opts, env):
         except OSError as exc:
             run.add('error', f'保存复核记录失败：{exc}')
 
+
+
+def export_notes(t, fmt, body):
+    """Manual exports keep the synchronous API. The UI can request background review."""
+    with t.start_lock:
+        if t.run.state in ('running', 'paused'):
+            return dict(ok=False, error='请先结束当前笔记任务')
+        if not note_export_sources(t):
+            return dict(ok=False, error='还没有可导出的笔记内容')
+        opts = dict(t.opts, export_pdf=fmt == 'pdf', review_pdf=fmt == 'pdf' and bool(body.get('review_pdf')))
+        if opts['review_pdf']:
+            for key in ('driver', 'model', 'effort', 'api_key'):
+                if key in body:
+                    opts[key] = body[key]
+            try:
+                drivers.selection(driver_for(opts), opts, dsh_home())
+            except ValueError as exc:
+                return dict(ok=False, error=str(exc))
+        driver = driver_for(opts)
+        key = str(opts.get('api_key') or '').strip() if driver == 'dsh' else ''
+        env = runner_environment(driver, 'read-only', key)
+        target = t.out_dir / '复习笔记整合版.docx'
+        run = RunState()
+        run.started = datetime.now().isoformat(timespec='seconds')
+        run.state = 'running'
+        run.review_stage = '准备整合复习笔记'
+        run.usage.update(t.usage())
+        run.lines = list(t.run.lines)
+        if key:
+            run.redact.append(key)
+        t.run = run
+
+    def work():
+        finish_report(t, target, opts, env)
+        with t.start_lock:
+            run.finished = datetime.now().isoformat(timespec='seconds')
+            t.last_usage = dict(run.usage)
+            t.save()
+            run.state = 'canceled' if run.cancel_requested else 'done'
+            return dict(t.review)
+
+    if body.get('background'):
+        threading.Thread(target=work, daemon=True).start()
+        return dict(ok=True, started=True)
+    review = work()
+    if not review.get('docx_hash') or (fmt == 'pdf' and not review.get('pdf')):
+        return dict(ok=False, error=review['message'])
+    result = dict(ok=True, docx=str(target), files=t.public()['files'], review=review)
+    if fmt == 'pdf':
+        result['pdf'] = str(target.with_suffix('.pdf'))
+    return result
 
 
 def start_run(t: Task, opts: dict, resume: bool = False) -> dict:
@@ -5067,6 +5158,8 @@ def _start_run(t, opts, resume):
         want_name = clean_outname((opts or {}).get("outname") or "")
         if code == 0 and has_output:
             if t.is_note:
+                if opts.get('export_pdf', True):
+                    finish_report(t, t.out_dir / '复习笔记整合版.docx', opts, env)
                 files = t.note_files()
                 t.run.add("app", f"✅ 复习笔记已生成：{t.note_dir}"
                                  f"（{len(files)} 个文件）")
@@ -5085,9 +5178,9 @@ def _start_run(t, opts, resume):
                 if want_name and want_docx in changed:
                     target = want_docx
                 finish_report(t, target, opts, env)
-                t.run.finished = datetime.now().isoformat(timespec="seconds")
-                if t.run.cancel_requested:
-                    t.run.state = 'canceled'
+            t.run.finished = datetime.now().isoformat(timespec="seconds")
+            if t.run.cancel_requested:
+                t.run.state = 'canceled'
             # 等 PDF 导出结束再标记完成：前端会一直轮询到此时刻，100% 才代表整份交付完成
             if t.run.state == "running":
                 t.run.state = "done"
@@ -5706,6 +5799,8 @@ class Handler(BaseHTTPRequestHandler):
                     "permission_mode": permission_mode(opts),
                     "extra": opts.get("extra") or "",
                     "chapters": opts["chapters"],
+                    'export_pdf': bool(opts.get('export_pdf', True)),
+                    'review_pdf': bool(opts.get('review_pdf', True)),
                 }
                 t.save()
                 write_manifest(t)
@@ -5766,6 +5861,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._err(str(exc))
             if t.is_note:
+                for key in ('export_pdf', 'review_pdf'):
+                    opts.setdefault(key, t.opts.get(key, True))
                 if opts.get("info"):
                     info = clean_note_info(opts["info"])
                     if info["course"]:
@@ -5782,6 +5879,8 @@ class Handler(BaseHTTPRequestHandler):
                     "permission_mode": permission_mode(opts),
                     "extra": opts.get("extra") or "",
                     "chapters": opts["chapters"],
+                    'export_pdf': bool(opts.get('export_pdf', True)),
+                    'review_pdf': bool(opts.get('review_pdf', True)),
                 }
                 t.save()
                 return self._json(start_run(t, opts, resume=True))
@@ -5917,23 +6016,8 @@ class Handler(BaseHTTPRequestHandler):
                 fmt = "pdf"
             else:
                 return self._err("导出格式只支持 docx 或 pdf")
-            sources = note_export_sources(t)
-            if not sources:
-                return self._err("还没有可导出的笔记内容（需要 00 / 章节 / 99 等 Markdown）")
-            try:
-                docx_path = build_note_docx(t, sources)
-            except Exception as e:
-                log("生成复习笔记整合 Word 失败\n" + traceback.format_exc())
-                return self._err(f"生成整合 Word 失败：{e}")
-            result = {"ok": True, "docx": str(docx_path), "files": t.public()["files"]}
-            if fmt == "pdf":
-                res = export_pdf(docx_path)
-                if not res.get("ok"):
-                    return self._err("整合 Word 已生成，但 PDF 转换失败："
-                                     + str(res.get("error") or "未知错误"))
-                result["pdf"] = res.get("pdf")
-                result["files"] = t.public()["files"]
-            return self._json(result)
+            result = export_notes(t, fmt, body)
+            return self._json(result, 200 if result['ok'] else 400)
 
         m = re.match(r"^/api/task/([^/]+)/replay/start$", p)
         if m:

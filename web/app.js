@@ -46,7 +46,7 @@ const noteState = {
   chaptersTouched: false,
   chaptersExplicit: false,
   chapterSeq: 0,
-  exporting: false,
+  review: {},
 };
 
 function noteRoleOf(m) {
@@ -221,13 +221,13 @@ function createModelControls(taskState) {
   function updateModelHint() {
     const model = models.find(m => m.id === modelSelect.value);
     const hint = modelHint;
-    const reviewing = !notes && $('fPdf').checked && $('fReview').checked;
+    const reviewing = $(notes ? 'nPdf' : 'fPdf').checked && $(notes ? 'nReview' : 'fReview').checked;
     const pics = taskState.materials.some(m => m.kind === '图片' || m.images?.length || m.scan_pages?.length);
     hint.style.color = (pics || reviewing) && model?.images === false ? 'var(--red)' : '';
     if (!model) {
       hint.textContent = hint.dataset.note || '使用当前执行器的模型、渠道与思考设置';
     } else if (model.images === false) {
-      hint.textContent = notes ? '不支持图片理解，扫描课件和试卷请选视觉模型' : '不支持图片理解，实验截图、扫描件及 PDF 逐页复核需要视觉模型';
+      hint.textContent = notes ? '不支持图片理解，扫描课件、试卷和 PDF 逐页复核请选视觉模型' : '不支持图片理解，实验截图、扫描件及 PDF 逐页复核需要视觉模型';
     } else {
       hint.textContent = model.images ? '支持图片理解' : '图片理解能力未知';
     }
@@ -1170,8 +1170,7 @@ function showPaused(reason) {
   $('pauseBox').hidden = false;
 }
 
-function showResult(files, review = {}) {
-  const result = $('reviewResult');
+function showReview(result, review = {}) {
   result.hidden = !review.message;
   const warning = ['manual', 'unverified', 'canceled'].includes(review.status);
   result.textContent = (warning ? '⚠ ' : '') + (review.message || '');
@@ -1189,6 +1188,10 @@ function showResult(files, review = {}) {
     }
     result.appendChild(details);
   }
+}
+
+function showResult(files, review = {}) {
+  showReview($('reviewResult'), review);
   const box = $('result');
   const actions = $('resultActions');
   actions.innerHTML = '';
@@ -1480,6 +1483,10 @@ function applyNoteTask(task, syncFields = true) {
   if (syncFields) writeNoteInfo(task.info || {});
   const o = task.opts || {};
   if (syncFields) {
+    $('nPdf').checked = o.export_pdf !== false;
+    $('nReview').checked = o.review_pdf !== false;
+    $('nReview').disabled = !$('nPdf').checked;
+    noteState.review = task.progress?.review || {};
     $('nDriver').value = o.driver || 'dsh';
     noteModels.loadModels({model: o.model || '', effort: o.effort || ''});
     if (o.permission_mode && [...$('nPermission').options].some((x) => x.value === o.permission_mode)) {
@@ -1757,6 +1764,8 @@ async function noteRun() {
       body: JSON.stringify({
         info,
         permission_mode: permission,
+        export_pdf: $('nPdf').checked,
+        review_pdf: $('nReview').checked,
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -1829,6 +1838,8 @@ async function noteResume() {
       body: JSON.stringify({
         info: readNoteInfo(),
         permission_mode: permission,
+        export_pdf: $('nPdf').checked,
+        review_pdf: $('nReview').checked,
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -1880,6 +1891,7 @@ async function pollNoteLog() {
         appendNoteLog(data.lines);
         noteState.logSeq = data.total;
       }
+      noteState.review = data.progress?.review || {};
       noteState.files = data.files || [];
       if (data.progress) setNoteProgress(data.progress);
       setNoteUsage(data.usage);
@@ -1910,7 +1922,7 @@ async function pollNoteLog() {
 }
 
 function fmtNoteEta(p) {
-  if (p.state !== 'running' || p.complete) return '';
+  if (p.state !== 'running' || p.complete || p.reviewing) return '';
   const left = Math.max(0, 1800 - (p.elapsed || 0));
   if (left > 120) return `预计还要约 ${Math.ceil(left / 60)} 分钟`;
   return '快好了';
@@ -1952,6 +1964,10 @@ function setNoteUsage(usage) {
 
 function setNoteProgress(p) {
   if (!p) return;
+  if (p.reviewing) {
+    $('nPause').hidden = true;
+    $('nRunHint').textContent = p.stage;
+  }
   const box = $('nProgress');
   const pct = Math.max(0, Math.min(100, Math.round(p.pct || 0)));
   const complete = !!p.complete || (pct >= 100 && p.state === 'done');
@@ -2028,6 +2044,7 @@ function noteFileRel(f) {
 }
 
 function showNoteResult(files, complete = true) {
+  showReview($('nReviewResult'), noteState.review);
   const box = $('nResult');
   const actions = $('nResultActions');
   actions.innerHTML = '';
@@ -2038,8 +2055,9 @@ function showNoteResult(files, complete = true) {
   const docx = all.find((f) => /\.docx$/i.test(f.name || ''));
   const pdf = all.find((f) => /\.pdf$/i.test(f.name || ''));
   if (!complete) {
-    $('nResultTitle').textContent =
-      `⚠ 运行结束，但笔记不完整：找到 ${md.length} 个 Markdown 文件`;
+    $('nResultTitle').textContent = noteState.review?.status === 'canceled'
+      ? '已中止复核，保留已生成的笔记'
+      : `⚠ 运行结束，但笔记不完整：找到 ${md.length} 个 Markdown 文件`;
     $('nResultTitle').style.color = 'var(--amber)';
   } else {
     $('nResultTitle').textContent = md.length
@@ -2062,6 +2080,7 @@ function showNoteResult(files, complete = true) {
     else mk('📘 导出整合 Word', 'ghost', () => exportNote('docx'));
     if (pdf) mk('📕 打开整合 PDF', 'ghost', () => openNoteFile(pdf));
     else mk('📕 导出整合 PDF', 'ghost', () => exportNote('pdf'));
+    if (pdf) mk('重新导出并逐页复核', 'ghost', () => exportNote('pdf', true));
   }
   mk('📂 笔记目录', 'ghost', () => openNoteTarget('notes'));
   mk('🗂 输出目录', 'ghost', () => openNoteTarget('out'));
@@ -2115,31 +2134,38 @@ async function openNoteTarget(target) {
   } catch (e) { toast(e.message); }
 }
 
-async function exportNote(format) {
-  if (!noteState.taskId) return;
-  if (noteState.exporting) return toast('正在生成整合版，请稍候…');
-  noteState.exporting = true;
-  toast(format === 'pdf'
-    ? '正在生成整合 Word 并转成 PDF，首次可能较慢…'
-    : '正在生成整合 Word…', 15000);
+async function exportNote(format, recheck = false) {
+  if (!noteState.taskId || noteState.running) return;
+  if (noteModels.loading) return toast('模型列表正在加载，请稍后重试');
+  const driver = $('nDriver').value;
+  const review = format === 'pdf' && (recheck || ($('nPdf').checked && $('nReview').checked));
+  noteState.running = true;
+  $('nRun').disabled = true;
+  $('nDriver').disabled = true;
+  noteModels.lockModelControls(true);
   try {
-    await api(`/api/task/${noteState.taskId}/note/export`, {
+    await api('/api/task/' + noteState.taskId + '/note/export', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ format }),
+      body: JSON.stringify({
+        format, driver, background: true, review_pdf: review,
+        ...noteModels.modelSelection(),
+        api_key: review && driver === 'dsh' ? $('nApiKey').value.trim() : '',
+      }),
     });
-    const full = await api(`/api/task/${noteState.taskId}`);
-    noteState.files = full.task.files || [];
-    const prog = full.task.progress || {};
-    const complete = prog.complete !== undefined
-      ? !!prog.complete
-      : noteState.files.some((f) => /\.md$/i.test(f.name || ''));
-    showNoteResult(noteState.files, complete);
-    toast(format === 'pdf' ? '整合 PDF 已生成' : '整合 Word 已生成', 5000);
-  } catch (e) {
-    toast(`导出失败：${e.message}`, 6000);
-  } finally {
-    noteState.exporting = false;
+    $('nResult').hidden = true;
+    $('nCancel').hidden = false;
+    $('nPause').hidden = true;
+    $('nLogbox').hidden = false;
+    $('nLogState').textContent = '正在导出';
+    $('nRunHint').textContent = '正在整合笔记…';
+    setState('running', '正在导出');
+    resetNoteProgress();
+    pollNoteLog();
+  } catch (error) {
+    noteState.running = false;
+    resetNoteRunUI('failed', '导出失败');
+    toast(error.message, 6000);
   }
 }
 
@@ -2154,6 +2180,7 @@ async function restoreNoteRun(task) {
     data = await api(`/api/task/${task.id}/log?from=0`);
   } catch (e) { return; }
   if (noteState.taskId !== task.id) return;
+  noteState.review = data.progress?.review || {};
   noteState.logSeq = data.total || 0;
   if (data.usage) setNoteUsage(data.usage);
   if (data.progress && (data.state === 'running' || data.progress.pct > 0)) {
@@ -2170,7 +2197,7 @@ async function restoreNoteRun(task) {
     $('nDriver').disabled = true;
     noteModels.lockModelControls(true);
     $('nCancel').hidden = false;
-    $('nPause').hidden = $('nDriver').value !== 'dsh';
+    $('nPause').hidden = data.progress?.reviewing || $('nDriver').value !== 'dsh';
     $('nRun').disabled = true;
     $('nLogbox').hidden = false;
     pollNoteLog();
@@ -2192,6 +2219,10 @@ async function restoreNoteRun(task) {
 }
 
 function blankNoteTask() {
+  noteState.review = {};
+  $('nPdf').checked = true;
+  $('nReview').checked = true;
+  $('nReview').disabled = false;
   $('nDriver').value = state.defaultDriver;
   noteModels.updateDriverUI();
   noteModels.loadModels();
@@ -3096,6 +3127,11 @@ $('nChapterCustom').addEventListener('input', () => {
   setNoteChapterState();
 });
 
+$('nPdf').onchange = () => {
+  $('nReview').disabled = !$('nPdf').checked;
+  noteModels.updateModelHint();
+};
+$('nReview').onchange = noteModels.updateModelHint;
 $('nRun').onclick = noteRun;
 $('nPause').onclick = notePause;
 $('nResume').onclick = noteResume;

@@ -548,6 +548,11 @@ kill              # 关闭启动的软件"></textarea>
         <label class="field wide"><span>查找模型</span><div class="model-search"><input id="nModelSearch" placeholder="搜索模型或渠道"><button type="button" class="btn ghost" id="nRefreshModels">刷新</button></div></label>
         <label class="field wide"><span>模型</span><select id="nModel"><option value="">沿用执行器默认设置</option></select><span class="muted small" id="nModelHint"></span></label>
         <label class="field wide"><span>思考强度</span><select id="nEffort"><option value="">默认</option></select></label>
+        <div class="field wide">
+          <span>输出</span>
+          <label class="chk"><input type="checkbox" id="nPdf" checked> 同时导出整合 Word 和 PDF</label>
+          <label class="chk"><input type="checkbox" id="nReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
+        </div>
         <label class="field wide">
           <span>执行权限</span>
           <select id="nPermission">
@@ -611,6 +616,7 @@ kill              # 关闭启动的软件"></textarea>
 
       <div class="result" id="nResult" hidden>
         <div class="result-title" id="nResultTitle">复习笔记已完成</div>
+        <div id="nReviewResult" hidden></div>
         <div class="result-actions" id="nResultActions"></div>
       </div>
     </section>
@@ -638,7 +644,7 @@ kill              # 关闭启动的软件"></textarea>
     </div>
     <div class="tips-card">
       <h3>整合版导出</h3>
-      <p class="muted small">笔记生成后，结果区可以导出「整合 Word」或「整合 PDF」：把 00-考试分析、各章笔记和 99-附录合并成一份文档。公式会以可读文本形式保留。</p>
+      <p class="muted small">整合版包含考试分析、各章笔记和附录。开启逐页复核后，所选模型会查看含目录的全部页图。需要修订时，程序在 Word 副本上调整排版并重新检查全部页面。</p>
     </div>
     <div class="tips-card">
       <h3>skill 位置</h3>
