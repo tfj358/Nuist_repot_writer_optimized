@@ -1123,7 +1123,7 @@ def parse_color(s) -> tuple | None:
 # ---------------------------------------------------------------- 设置面板
 # 只允许从界面修改下列键；其余键（例如未来新增的）会原样保留在 config.json
 CONFIG_FIELDS = [
-    {'key': 'default_driver', 'label': '实验报告默认驱动', 'type': 'select', 'group': '运行环境',
+    {'key': 'default_driver', 'label': '报告与笔记默认驱动', 'type': 'select', 'group': '运行环境',
      'options': [{'value': key, 'label': label} for key, label in DRIVER_LABELS.items()],
      'hint': '重新打开页面后生效，历史报告使用任务中保存的选择'},
     {'key': 'codex', 'label': 'Codex 可执行文件', 'type': 'text', 'group': '运行环境', 'wide': True,
@@ -2433,7 +2433,7 @@ class Task:
         elif st == "running":
             pct = min(50, 8 + 42 * min(1.0, elapsed / EXPECTED_NOTE_SECONDS))
             if not self.run.last_output and elapsed < 20:
-                stage = "启动 DSH"
+                stage = "启动 " + DRIVER_LABELS[driver_for(self.opts)]
             elif elapsed < 15:
                 stage = "加载 skill · 抽取课件"
             else:
@@ -2462,7 +2462,7 @@ class Task:
 
         chapters_done = complete or appendix
         steps = [
-            {"key": "start", "label": "启动 DSH",
+            {"key": "start", "label": "启动 " + DRIVER_LABELS[driver_for(self.opts)],
              "state": state_of(bool(self.run.started or complete), st == "running")},
             {"key": "outline", "label": "抽取课件 · 建立大纲",
              "state": state_of(outline or bool(mds), st == "running" and not outline)},
@@ -2877,8 +2877,8 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
     elif ext in PDF_EXT:
         sparse = []
         text, pages, used, range_warn = extract_pdf(dst, extract_range, sparse)
-        if sparse and not t.is_note:
-            entry['scan_pages'] = used
+        if sparse:
+            entry['scan_pages'] = sparse if t.is_note else used
         entry["pages"] = pages
         entry["range"] = extract_range
         entry["used_pages"] = used
@@ -2888,7 +2888,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
         if len(re.sub(r"\s", "", text)) < 30 * max(1, checks):
             entry["note"] = (f"共 {pages} 页"
                              + (f"，已抽取第 {format_page_ranges(used)} 页" if extract_range else "")
-                             + "，文字较少，报告任务将尝试逐页渲染")
+                             + "，文字较少，将尝试逐页渲染")
             warn.append(f"{dst.name}：PDF 无文字层，可能是扫描件")
         elif extract_range:
             entry["note"] = (f"共 {pages} 页，已抽取第 {format_page_ranges(used)} 页"
@@ -3753,7 +3753,7 @@ ReportWriter 刻意**没有**把它们写进本提示词，所以你不需要、
 
 
 def stage_note_skill(t: Task) -> Path | None:
-    """把笔记 skill 复制进任务目录，保证 DSH 沙箱内一定能读到全部 references/模板/脚本。"""
+    """把笔记 skill 复制进任务目录，保证任务沙箱内一定能读到全部 references/模板/脚本。"""
     src = note_skill_dir()
     if not src:
         return None
@@ -3768,13 +3768,24 @@ def stage_note_skill(t: Task) -> Path | None:
         return src
 
 
-def note_has_deliverable(t: Task) -> bool:
+def note_versions(t):
+    versions = {}
+    for path in t.note_dir.rglob('*.md'):
+        if path.is_file() and not path.is_symlink():
+            stat = path.stat()
+            if stat.st_size:
+                versions[path] = (stat.st_mtime_ns, stat.st_size)
+    return versions
+
+
+def note_has_deliverable(t: Task, previous=None) -> bool:
     """至少要有“逐章笔记”和（考试分析或附录），才算完成，避免半成品报 100%。"""
     nd = t.note_dir
     if not nd.exists():
         return False
     try:
-        mds = [p for p in nd.rglob("*.md") if p.is_file() and p.stat().st_size > 0]
+        versions = note_versions(t)
+        mds = [p for p, version in versions.items() if not previous or previous.get(p) != version]
     except OSError:
         return False
     analysis = any(p.name.startswith("00-") for p in mds)
@@ -4281,7 +4292,7 @@ def normalize_note_output(t: Task):
 
 
 def build_note_prompt(t: Task, opts: dict) -> str:
-    """全自动复习笔记提示词：把 skill 直接指给 DSH，信息一次给全，不让它反问。"""
+    """全自动复习笔记提示词：把 skill 直接指给执行器，信息一次给全，不让它反问。"""
     info = t.info or {}
     course = str(info.get("course") or "").strip() or "未命名课程"
     exam_type = str(info.get("exam_type") or "期末").strip()
@@ -4759,11 +4770,11 @@ def start_run(t: Task, opts: dict, resume: bool = False) -> dict:
 
 
 def _start_run(t, opts, resume):
-    driver = driver_for(opts) if not t.is_note else 'dsh'
+    driver = driver_for(opts)
     label = DRIVER_LABELS[driver]
-    model, effort = ('', '') if t.is_note else drivers.selection(driver, opts, dsh_home())
+    model, effort = drivers.selection(driver, opts, dsh_home())
     if driver == 'workbuddy' and permission_mode(opts) != 'workspace-write':
-        return {'ok': False, 'error': 'WorkBuddy 仅支持只读材料、宿主排版模式'}
+        return {'ok': False, 'error': 'WorkBuddy 仅支持只读材料、宿主保存模式'}
     if resume and driver != 'dsh':
         return {'ok': False, 'error': '只有 DSH 支持继续暂停的会话'}
     if driver == 'workbuddy':
@@ -4791,16 +4802,26 @@ def _start_run(t, opts, resume):
             prompt = build_resume_prompt(t, opts, str(paused.get("reason") or "用户手动暂停"))
         prompt_path = t.path / "继续说明.md"
     else:
-        if driver in ('codex', 'workbuddy'):
+        if t.is_note:
+            prompt = build_note_prompt(t, opts)
+            if driver == 'codex':
+                prompt = prompt.replace('read_image', 'view_image')
+            if driver == 'workbuddy':
+                prompt = prompt.replace('read_image', 'Read').replace('写文件是允许的', '仅允许读取材料')
+        elif driver in ('codex', 'workbuddy'):
             course = workflow.choose(COURSES, match_course, t, opts)
             prompt = workflow.prompt(t, opts, CONFIG, driver, course, out_docx(t, opts), _write_docx_template_outline)
             prompt += chr(10) + scan_manifest(t)
         else:
-            prompt = build_note_prompt(t, opts) if t.is_note else build_prompt(t, opts)
+            prompt = build_prompt(t, opts)
         prompt_path = t.path / "任务说明.md"
-    if resume and not t.is_note:
-        prompt += chr(10) + scan_manifest(t)
-    if not t.is_note and driver != 'workbuddy':
+    if t.is_note or resume:
+        scans = scan_manifest(t)
+        if scans:
+            prompt += '\n请逐页查看以下扫描材料，仅使用所选范围。\n' + scans
+    if t.is_note and driver != 'dsh':
+        prompt += workflow.note_delivery_prompt(t, driver)
+    elif not t.is_note and driver != 'workbuddy':
         prompt += workflow.HOST_FALLBACK
     prompt_path.write_text(prompt, "utf-8")
     t.work_dir.mkdir(parents=True, exist_ok=True)
@@ -4815,7 +4836,10 @@ def _start_run(t, opts, resume):
     if not t.is_note and not t.cover_path.exists():
         build_cover(t)
 
-    previous = report_files(t) if not t.is_note else {}
+    if t.is_note:
+        previous = {} if resume else note_versions(t)
+    else:
+        previous = report_files(t)
     t.review = {}
     t.run = RunState()
     if resume:
@@ -4962,14 +4986,27 @@ def _start_run(t, opts, resume):
             try:
                 if t.run.event_failed or not t.run.wb_success:
                     raise ValueError('WorkBuddy 未完成本轮生成')
-                workflow.wb_document(t, t.run.wb_text, out_docx(t, opts))
+                if t.is_note:
+                    t.run.answer = t.run.wb_text
+                    t.run.wb_text = ''
+                else:
+                    workflow.wb_document(t, t.run.wb_text, out_docx(t, opts))
             except Exception as exc:
                 t.run.add('error', f'WorkBuddy 排版失败：{exc}')
                 code = 1
         if t.run.event_failed:
             code = 1
-        if t.is_note:
-            normalize_note_output(t)
+        if t.is_note and not t.run.cancel_requested and code == 0:
+            if driver == 'workbuddy' or t.run.answer.strip().startswith('HOST_NOTES:'):
+                try:
+                    workflow.save_note_bundle(t, t.run.answer)
+                    t.run.answer = f'DONE: {t.note_dir}'
+                    t.run.add('app', '已校验并保存逐章 Markdown 笔记')
+                except (ValueError, OSError) as exc:
+                    code = 1
+                    t.run.add('error', f'保存复习笔记失败：{exc}')
+            else:
+                normalize_note_output(t)
         t.run.exit_code = code
         t.run.finished = datetime.now().isoformat(timespec="seconds")
         if t.run.cancel_requested:
@@ -4982,7 +5019,7 @@ def _start_run(t, opts, resume):
             return
         if t.is_note:
             dm = re.search(r"DONE:\s*(.+?)\s*$", t.run.answer, re.M)
-            has_output = note_has_deliverable(t)
+            has_output = note_has_deliverable(t, previous)
         else:
             dm = re.search(r"DONE:\s*(.+?\.docx)", t.run.answer)
             if code == 0 and t.run.answer.strip().startswith('HOST_DOCX:') and not t.run.cancel_requested:
@@ -5028,7 +5065,7 @@ def _start_run(t, opts, resume):
             return
         want_docx = out_docx(t, opts)
         want_name = clean_outname((opts or {}).get("outname") or "")
-        if code == 0 and (has_output or (t.is_note and dm)):
+        if code == 0 and has_output:
             if t.is_note:
                 files = t.note_files()
                 t.run.add("app", f"✅ 复习笔记已生成：{t.note_dir}"
@@ -5648,6 +5685,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("任务正在运行中")
             if t.run.state == "paused":
                 return self._err("任务已暂停，请先继续或结束当前任务")
+            try:
+                driver = driver_for(opts)
+                model, effort = drivers.selection(driver, opts, dsh_home())
+            except ValueError as exc:
+                return self._err(str(exc))
             if t.is_note:
                 info = clean_note_info(opts.get("info") or t.info)
                 if not info["course"]:
@@ -5660,6 +5702,7 @@ class Handler(BaseHTTPRequestHandler):
                 t.info = info
                 opts["chapters"] = clean_chapter_list(opts.get("chapters"))
                 t.opts = {
+                    'driver': driver, 'model': model, 'effort': effort,
                     "permission_mode": permission_mode(opts),
                     "extra": opts.get("extra") or "",
                     "chapters": opts["chapters"],
@@ -5673,11 +5716,6 @@ class Handler(BaseHTTPRequestHandler):
             if not opts["outname"]:
                 opts.pop("outname", None)
             # 记住本轮选项，历史任务里能还原
-            try:
-                driver = driver_for(opts)
-                model, effort = drivers.selection(driver, opts, dsh_home())
-            except ValueError as exc:
-                return self._err(str(exc))
             t.opts = {
                 'driver': driver, 'model': model, 'effort': effort,
                 "outname": opts.get("outname") or "",
@@ -5698,6 +5736,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("任务不存在", 404)
             if t.run.state != "running":
                 return self._err("任务没有在运行")
+            if driver_for(t.opts) != 'dsh':
+                return self._err('只有 DSH 支持暂停当前会话')
             if t.run.review_stage:
                 return self._err("导出和复核期间可中止任务，无法暂停写作会话")
             if not t.run.session_id:
@@ -5716,6 +5756,15 @@ class Handler(BaseHTTPRequestHandler):
             if t.run.state != "paused":
                 return self._err("当前任务没有暂停")
             opts = self._json_body()
+            if opts.get('driver', 'dsh') != 'dsh':
+                return self._err('继续原会话需要使用 DSH')
+            for key in ('model', 'effort'):
+                opts.setdefault(key, t.opts.get(key, ''))
+            try:
+                driver = driver_for(opts)
+                model, effort = drivers.selection(driver, opts, dsh_home())
+            except ValueError as exc:
+                return self._err(str(exc))
             if t.is_note:
                 if opts.get("info"):
                     info = clean_note_info(opts["info"])
@@ -5729,6 +5778,7 @@ class Handler(BaseHTTPRequestHandler):
                     opts["chapters"] = (t.opts or {}).get("chapters") or []
                 opts["chapters"] = clean_chapter_list(opts.get("chapters"))
                 t.opts = {
+                    'driver': driver, 'model': model, 'effort': effort,
                     "permission_mode": permission_mode(opts),
                     "extra": opts.get("extra") or "",
                     "chapters": opts["chapters"],
@@ -5737,10 +5787,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(start_run(t, opts, resume=True))
             if not opts.get("permission_mode"):
                 opts["permission_mode"] = (t.opts or {}).get("permission_mode") or permission_mode()
-            if opts.get('driver', 'dsh') != 'dsh':
-                return self._err('继续原会话需要使用 DSH')
-            for key in ('model', 'effort'):
-                opts.setdefault(key, t.opts.get(key, ''))
             opts.setdefault("review_pdf", t.opts.get("review_pdf", True))
             if "export_pdf" not in opts:
                 opts["export_pdf"] = (t.opts or {}).get("export_pdf", True)
@@ -5751,11 +5797,6 @@ class Handler(BaseHTTPRequestHandler):
             opts["outname"] = clean_outname(opts.get("outname") or (t.opts or {}).get("outname") or "")
             if not opts["outname"]:
                 opts.pop("outname", None)
-            try:
-                driver = driver_for(opts)
-                model, effort = drivers.selection(driver, opts, dsh_home())
-            except ValueError as exc:
-                return self._err(str(exc))
             t.opts = {
                 'driver': driver, 'model': model, 'effort': effort,
                 "outname": opts.get("outname") or "",

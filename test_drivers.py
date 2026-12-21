@@ -69,3 +69,51 @@ class DriverTests(unittest.TestCase):
         self.task.opts = dict(driver='codex', model='a', effort='high')
         self.task.save()
         self.assertEqual(app.Task.load(self.root).public()['opts'], self.task.opts)
+
+    def test_note_history_and_legacy_driver(self):
+        self.task.kind = 'notes'
+        self.task.save()
+        old = app.Task.load(self.root)
+        self.assertEqual(app.driver_for(old.opts), 'dsh')
+        old.opts = dict(driver='workbuddy', model='custom-local:test', effort='medium')
+        old.save()
+        restored = app.Task.load(self.root)
+        self.assertEqual(restored.public()['opts'], old.opts)
+        self.assertIn('WorkBuddy', restored.progress()['steps'][0]['label'])
+
+    def test_note_bundle_and_rerun(self):
+        self.task.kind = 'notes'
+        bundle = '''HOST_NOTES:
+@@ README.md
+索引
+@@ 00-考试分析.md
+估算
+@@ 01-第1章.md
+欧姆定律
+@@ 99-附录.md
+公式
+@@ 制作说明.md
+来源'''
+        workflow.save_note_bundle(self.task, bundle)
+        self.assertEqual(len(app.note_export_sources(self.task)), 3)
+        previous = app.note_versions(self.task)
+        self.assertFalse(app.note_has_deliverable(self.task, previous))
+        for invalid in ('../outside.md', '01-../bad.md', '00-考试分析.md'):
+            with self.assertRaises(ValueError):
+                workflow.save_note_bundle(self.task, bundle.replace('01-第1章.md', invalid))
+        with self.assertRaises(ValueError):
+            workflow.save_note_bundle(self.task, bundle.split('@@ 99-')[0])
+        self.assertEqual(app.note_versions(self.task), previous)
+        self.task.run.cancel_requested = True
+        with self.assertRaises(InterruptedError):
+            workflow.save_note_bundle(self.task, bundle)
+        self.assertEqual(app.note_versions(self.task), previous)
+
+    def test_notes_only_include_selected_text(self):
+        self.task.kind = 'notes'
+        (self.task.mat_dir / 'slides.txt').write_text('全部章节', 'utf8')
+        (self.task.txt_dir / 'selected.txt').write_text('已选章节', 'utf8')
+        self.task.materials = [dict(path='材料/slides.txt', text='材料/抽取文本/selected.txt')]
+        prompt = workflow.note_delivery_prompt(self.task, 'workbuddy')
+        self.assertIn('已选章节', prompt)
+        self.assertNotIn('全部章节', prompt)

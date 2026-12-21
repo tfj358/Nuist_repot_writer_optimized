@@ -172,14 +172,14 @@ foreach ($c in $DshCandidates) {
 if (-not $Dsh) {
     Write-Host '      没自动找到 dsh.cmd。' -ForegroundColor Yellow
     Info '通常在这里：<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd'
-    $ans = Read-Host '      请粘贴 dsh.cmd 的完整路径（直接回车跳过，可使用 Codex 或 WorkBuddy 写报告）'
+    $ans = Read-Host '      请粘贴 dsh.cmd 的完整路径（直接回车跳过，可使用 Codex 或 WorkBuddy 写报告和复习笔记）'
     if ($ans) {
         $ans = $ans.Trim('"', ' ')
         if (Test-Path -LiteralPath $ans) { $Dsh = (Resolve-Path -LiteralPath $ans).Path }
         else { Warn "这个路径不存在：$ans" }
     }
 }
-if ($Dsh) { Ok $Dsh } else { Warn '未配置 DSH，可使用 Codex 或 WorkBuddy 写报告。复习笔记需要 DSH。' }
+if ($Dsh) { Ok $Dsh } else { Warn '未配置 DSH，可使用 Codex 或 WorkBuddy 写报告和复习笔记。' }
 
 # DSH 写报告需要鉴权：桌面端登录账号，或 DEEPSEEK_API_KEY
 $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }

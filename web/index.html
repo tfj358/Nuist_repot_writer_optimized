@@ -538,13 +538,24 @@ kill              # 关闭启动的软件"></textarea>
 
       <div class="run-opts">
         <label class="field wide">
-          <span>DSH 执行权限</span>
+          <span>执行驱动</span>
+          <select id="nDriver">
+            <option value="codex">Codex</option>
+            <option value="dsh">DeepSeek Harness</option>
+            <option value="workbuddy">WorkBuddy</option>
+          </select>
+        </label>
+        <label class="field wide"><span>查找模型</span><div class="model-search"><input id="nModelSearch" placeholder="搜索模型或渠道"><button type="button" class="btn ghost" id="nRefreshModels">刷新</button></div></label>
+        <label class="field wide"><span>模型</span><select id="nModel"><option value="">沿用执行器默认设置</option></select><span class="muted small" id="nModelHint"></span></label>
+        <label class="field wide"><span>思考强度</span><select id="nEffort"><option value="">默认</option></select></label>
+        <label class="field wide">
+          <span>执行权限</span>
           <select id="nPermission">
             <option value="workspace-write">标准（仅任务目录，推荐）</option>
             <option value="danger-full-access">完全访问（允许运行外部程序）</option>
           </select>
         </label>
-        <label class="field wide">
+        <label class="field wide" id="nDshKeyField">
           <span>DSH API Key（可选；没有登录 DSH 账号时填写）</span>
           <input id="nApiKey" type="password" autocomplete="new-password"
                  placeholder="sk-… 只传给本次 DSH 进程，不写入磁盘或日志">
@@ -619,7 +630,7 @@ kill              # 关闭启动的软件"></textarea>
         <li><code>99-附录-公式口诀与抱佛脚.md</code><br>公式速查、口诀、考前冲刺路径</li>
         <li><code>README.md</code>：索引与推荐阅读顺序</li>
       </ol>
-      <p class="muted small">全自动执行：软件把课件、试卷和考试信息一次性交给 DSH，模型按 exam-cram-notes skill 的五阶段流程直接产出，不再向你提问。</p>
+      <p class="muted small">全自动执行：软件把课件、试卷和考试信息一次性交给所选驱动，模型按 exam-cram-notes skill 的五阶段流程直接产出，不再向你提问。</p>
     </div>
     <div class="tips-card">
       <h3>没有往年试卷？</h3>
