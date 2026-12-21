@@ -1,6 +1,6 @@
 # Skill 与 ReportWriter 优化对比
 
-本次更新将本地已验证的实验报告 Skill 优化同步到 ReportWriter 仓库的内置 skill/nuist-stem-lab-report。原版仓库为当前 main 分支 v1.2，宿主程序已有 PDF 抽取、DOCX 生成和 Word PDF 导出能力。
+本次更新将本地已验证的实验报告 Skill 优化同步到 ReportWriter 仓库的内置 skill/nuist-stem-lab-report。原版仓库为v1.2（d9fca96），宿主程序已有 PDF 抽取、DOCX 生成和 Word PDF 导出能力。
 
 ## 原版与更新版差异
 
@@ -34,4 +34,8 @@ python scripts/audit_report_content.py 报告.docx --evidence-text 指导书.txt
 
 内容脚本统计正文中的图片引用、表格和原生公式。每个 m:oMath 计一次。曲线检查查找相关图题和相邻图形，图例、数据来源和曲线正确性仍需人工或模型核对。扫描件告警提示回看原页。返回 0 表示未触发提示，1 表示需复核。
 
-ReportWriter v1.2 使用 pypdf 提取文字，勾选导出后由宿主调用 Word 转换 PDF。扫描页阅读依赖运行环境提供渲染和看图工具。宿主未回传最终页面时，逐页验收仍需人工完成。使用原程序的在线 Skill 更新功能可能覆盖本仓库的改动。
+## 宿主程序的变化
+
+原版在 Word 导出后结束。优化版在新建和续写报告时提供默认开启的逐页复核。Windows.Data.Pdf 渲染页面，独立 DSH 会话按文件名返回检查结果，程序核对每张图对应的成功调用记录。首张按封面模糊处理，只检查整体布局。正文存在排版问题时最多修订一次，复查全部通过后交付修订稿。缺页、读图失败或修订改变正文时保留初稿并提示人工检查。详细记录见任务目录的验收.json。
+
+默认关闭原版的上游 Skill 更新检查。手动更新上游 Skill 可能覆盖本仓库的优化规则。
