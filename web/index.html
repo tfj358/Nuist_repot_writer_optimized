@@ -319,6 +319,11 @@ kill              # 关闭启动的软件"></textarea>
           <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
         </div>
         <label class="field wide">
+          <span>Token 预算（可选）</span>
+          <input id="fBudget" type="number" min="0" max="10000000000" step="1" placeholder="留空或 0 表示不限">
+          <span class="muted small">累计用量达 80% 时提醒，达预算后停止发起新复核。正在执行的请求可能超额。</span>
+        </label>
+        <label class="field wide">
           <span>复核模型（内容和 PDF）</span>
           <select id="reviewModel"><option value="">沿用写作模型及思考强度</option></select>
         </label>
@@ -334,7 +339,7 @@ kill              # 关闭启动的软件"></textarea>
           </select>
         </label>
         <label class="field wide">
-          <span>输出文件名（可选，不填就由 AI 自己起名）</span>
+          <span>输出文件名（可选，默认使用实验报告）</span>
           <input id="fOutName" placeholder="例：信息安全技术与实践_第11章_实验报告（不用写 .docx）">
         </label>
         <label class="field wide" id="dshKeyField">
@@ -561,10 +566,15 @@ kill              # 关闭启动的软件"></textarea>
         <div class="field wide">
           <span>输出</span>
           <label class="chk"><input type="checkbox" id="nContent" checked> 独立核对章节、考频、公式与例题，尝试修订整合 Word 一次</label>
-          <span class="muted small">内容复核会发送笔记正文、课件与试卷摘录及最多 4 张扫描页，按批消耗 Token。分章 Markdown 保留原文。</span>
+          <span class="muted small">内容复核会发送笔记正文、课件与试卷摘录及每批最多 4 张相关扫描页，按批消耗 Token。分章 Markdown 保留原文。</span>
           <label class="chk"><input type="checkbox" id="nPdf" checked> 导出整合 Word 和 PDF</label>
           <label class="chk"><input type="checkbox" id="nReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
         </div>
+        <label class="field wide">
+          <span>Token 预算（可选）</span>
+          <input id="nBudget" type="number" min="0" max="10000000000" step="1" placeholder="留空或 0 表示不限">
+          <span class="muted small">累计用量达 80% 时提醒，达预算后停止发起新复核。正在执行的请求可能超额。</span>
+        </label>
         <label class="field wide">
           <span>复核模型（内容和 PDF）</span>
           <select id="nReviewModel"><option value="">沿用写作模型及思考强度</option></select>
@@ -664,7 +674,7 @@ kill              # 关闭启动的软件"></textarea>
     </div>
     <div class="tips-card">
       <h3>整合版导出</h3>
-      <p class="muted small">整合版包含考试分析、各章笔记和附录。开启逐页复核后，所选模型会查看含目录的全部页图。需要修订时，程序在 Word 副本上调整排版并重新检查全部页面。</p>
+      <p class="muted small">整合版包含考试分析、各章笔记和附录。开启逐页复核后，所选模型会查看含目录的全部页图。需要修订时，程序在 Word 副本上调整排版并比对全部页面，复查变化页、问题页和相邻页。</p>
     </div>
     <div class="tips-card">
       <h3>skill 位置</h3>

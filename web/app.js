@@ -657,6 +657,7 @@ function applyTask(task, restore = false) {
   $('fPdf').checked = o.export_pdf !== false;
   $('fReview').checked = $('fPdf').checked && o.review_pdf !== false;
   $('fContent').checked = o.content_review !== false;
+  $('fBudget').value = o.token_budget || '';
   if (o.course_key) $('fCourseKey').value = o.course_key;
   if (o.permission_mode) $('fPermission').value = o.permission_mode;
   if (restore) {
@@ -910,6 +911,7 @@ async function runTask() {
         export_pdf: $('fPdf').checked,
         review_pdf: $('fReview').checked,
         content_review: $('fContent').checked,
+        token_budget: $('fBudget').value,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
         driver: $('fDriver').value,
@@ -987,6 +989,7 @@ async function resumeTask() {
         export_pdf: $('fPdf').checked,
         review_pdf: $('fReview').checked,
         content_review: $('fContent').checked,
+        token_budget: $('fBudget').value,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
         driver: $('fDriver').value,
@@ -1107,22 +1110,40 @@ function fmtNum(n) {
   return Number(n || 0).toLocaleString('zh-CN');
 }
 
-function setUsage(usage) {
-  const el = $('tokenLine');
-  if (!usage || !usage.steps) {
-    el.hidden = true;
-    el.textContent = '';
-    return;
+function showUsage(el, usage) {
+  const expanded = el.querySelector('details')?.open;
+  el.replaceChildren();
+  el.hidden = !usage?.steps;
+  if (el.hidden) return;
+  const details = document.createElement('details');
+  details.open = expanded ?? false;
+  const summary = document.createElement('summary');
+  const total = usage.missing === usage.steps ? '未知' : fmtNum(usage.totalTokens);
+  const budget = usage.budget ? ' / ' + fmtNum(usage.budget) : '';
+  summary.textContent = 'Token 累计 ' + total + budget + ' · ' + usage.steps + ' 条用量记录';
+  if (usage.missing) summary.textContent += ' · ' + usage.missing + ' 条用量未知';
+  if (usage.budget && usage.totalTokens >= usage.budget * 0.8) {
+    summary.textContent += usage.totalTokens >= usage.budget ? ' · 已达预算' : ' · 已用至少 80%';
+    summary.className = 'budget-warning';
   }
-  const parts = [
-    `输入 ${fmtNum(usage.inputTokens)}`,
-    `输出 ${fmtNum(usage.outputTokens)}`,
-  ];
-  if (usage.cacheReadTokens) parts.push(`缓存读 ${fmtNum(usage.cacheReadTokens)}`);
-  if (usage.cacheWriteTokens) parts.push(`缓存写 ${fmtNum(usage.cacheWriteTokens)}`);
-  parts.push(`总计 ${fmtNum(usage.totalTokens)}`);
-  el.hidden = false;
-  el.textContent = `Token 用量（${usage.steps} 步）：` + parts.join(' · ');
+  details.append(summary);
+  const phases = Object.keys(usage.phases || {}).length ? usage.phases : {历史用量: usage};
+  for (const [name, row] of Object.entries(phases)) {
+    const entry = document.createElement('div');
+    const count = key => row[key] == null ? '未知' : fmtNum(row[key]);
+    entry.textContent = [name + ' ' + count('totalTokens'), '输入 ' + count('inputTokens'),
+      '输出 ' + count('outputTokens'), '缓存读 ' + count('cacheReadTokens'),
+      '缓存写 ' + count('cacheWriteTokens'), '推理 ' + count('reasoningTokens')].join(' · ');
+    details.append(entry);
+  }
+  const hint = document.createElement('div');
+  hint.textContent = '按驱动上报统计，缓存和推理可能已计入总量。未知项未估算。';
+  details.append(hint);
+  el.append(details);
+}
+
+function setUsage(usage) {
+  showUsage($('tokenLine'), usage);
 }
 
 function setProgress(p) {
@@ -1210,6 +1231,7 @@ function showReview(result, review = {}) {
     const effort = content.effort ?? review.effort;
     message.textContent = content.status === 'local' ? content.message
       : [content.message, model || '默认模型', effort || '默认强度'].join(' · ');
+    if (content.scope) message.textContent += ' · ' + content.scope;
     result.appendChild(message);
     if (review.figures) {
       const figures = document.createElement('div');
@@ -1226,7 +1248,7 @@ function showReview(result, review = {}) {
       details.open = pending > 0 && content.status !== 'revised';
       for (const item of content[key]) {
         const row = document.createElement('div');
-        row.textContent = [labels[item.status], item.item, item.evidence].join(' · ');
+        row.textContent = [labels[item.status] + (item.reused ? '（复用初检）' : ''), item.item, item.evidence].join(' · ');
         if (item.status !== 'pass') row.style.color = 'var(--amber)';
         details.appendChild(row);
       }
@@ -1242,7 +1264,8 @@ function showReview(result, review = {}) {
     details.open = warning;
     for (const [page, finding] of Object.entries(review[key]).sort()) {
       const row = document.createElement('div');
-      row.textContent = page + ' · ' + (finding === 'PASS' ? '通过' : finding);
+      const reused = key === 'recheck' && review.reused_pages?.includes(page);
+      row.textContent = page + ' · ' + (finding === 'PASS' ? '通过' : finding) + (reused ? '（复用初检）' : '');
       details.appendChild(row);
     }
     result.appendChild(details);
@@ -1543,6 +1566,7 @@ function applyNoteTask(task, syncFields = true) {
   const o = task.opts || {};
   if (syncFields) {
     $('nContent').checked = o.content_review !== false;
+    $('nBudget').value = o.token_budget || '';
     $('nPdf').checked = o.export_pdf !== false;
     $('nReview').checked = $('nPdf').checked && o.review_pdf !== false;
     noteState.review = task.progress?.review || {};
@@ -1826,6 +1850,7 @@ async function noteRun() {
         export_pdf: $('nPdf').checked,
         review_pdf: $('nReview').checked,
         content_review: $('nContent').checked,
+        token_budget: $('nBudget').value,
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -1901,6 +1926,7 @@ async function noteResume() {
         export_pdf: $('nPdf').checked,
         review_pdf: $('nReview').checked,
         content_review: $('nContent').checked,
+        token_budget: $('nBudget').value,
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -2006,21 +2032,7 @@ function renderNoteSteps(steps) {
 }
 
 function setNoteUsage(usage) {
-  const el = $('nTokenLine');
-  if (!usage || !usage.steps) {
-    el.hidden = true;
-    el.textContent = '';
-    return;
-  }
-  const parts = [
-    `输入 ${fmtNum(usage.inputTokens)}`,
-    `输出 ${fmtNum(usage.outputTokens)}`,
-  ];
-  if (usage.cacheReadTokens) parts.push(`缓存读 ${fmtNum(usage.cacheReadTokens)}`);
-  if (usage.cacheWriteTokens) parts.push(`缓存写 ${fmtNum(usage.cacheWriteTokens)}`);
-  parts.push(`总计 ${fmtNum(usage.totalTokens)}`);
-  el.hidden = false;
-  el.textContent = `Token 用量（${usage.steps} 步）：` + parts.join(' · ');
+  showUsage($('nTokenLine'), usage);
 }
 
 function setNoteProgress(p) {
@@ -2212,6 +2224,7 @@ async function exportNote(format, recheck = false) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        token_budget: $('nBudget').value,
         format, driver, background: true, review_pdf: review, content_review: content,
         ...noteModels.modelSelection(),
         api_key: (content || review) && driver === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -2284,6 +2297,7 @@ async function restoreNoteRun(task) {
 
 function blankNoteTask() {
   noteState.review = {};
+  $('nBudget').value = '';
   $('nContent').checked = true;
   $('nPdf').checked = true;
   $('nReview').checked = true;

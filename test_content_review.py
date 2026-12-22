@@ -150,6 +150,7 @@ class ReviewTests(unittest.TestCase):
         f = self.task.mat_dir / 'guide.pdf'
         f.write_bytes(b'sample')
         page = self.task.work_dir / 'page.png'
+        page.write_bytes(b'rendered')
         self.task.materials = [dict(path='材料/guide.pdf', scan_pages=[1])] * 2
         with patch.object(app.pdf_review, 'render', return_value=[page]) as render:
             app.scan_manifest(self.task)

@@ -32,6 +32,7 @@ import urllib.request
 
 import drivers
 import workflow
+import resources
 import pdf_review
 import content_review
 import replay as replay_engine   # 自动复现引擎（同目录 replay.py）
@@ -574,7 +575,7 @@ def consume_codex_event(run, line: str):
         run.add("error", str(error.get("message", "Codex 执行失败") if isinstance(error, dict) else error))
     elif kind == "turn.completed":
         usage = event.get('usage') or {}
-        run.add_usage(dict(inputTokens=usage.get('input_tokens'), outputTokens=usage.get('output_tokens')))
+        run.add_usage(usage, 'codex')
         run.add("stdout", "Codex 本轮执行结束，正在检查报告文件…")
 
 
@@ -1972,6 +1973,7 @@ class RunState:
         self.pause_requested = False
         self.cancel_requested = False
         self.pause_reason = ""
+        self.phase = "写作"
         self.usage = {
             "inputTokens": 0, "outputTokens": 0,
             "cacheReadTokens": 0, "cacheWriteTokens": 0,
@@ -1989,21 +1991,13 @@ class RunState:
         with self.lock:
             self.lines.append([len(self.lines), stream, text])
 
-    def add_usage(self, usage: dict):
-        if not isinstance(usage, dict):
-            return
-        def num(key):
-            try:
-                return int(usage.get(key) or 0)
-            except (TypeError, ValueError):
-                return 0
-        fields = {k: num(k) for k in
-                  ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens")}
-        total = num("totalTokens") or sum(fields.values())
-        for k, v in fields.items():
-            self.usage[k] += v
-        self.usage["totalTokens"] += total
-        self.usage["steps"] += 1
+    def add_usage(self, usage, driver='dsh'):
+        with self.lock:
+            resources.record(self.usage, usage, driver, self.phase)
+        limit = self.usage.get('budget', 0)
+        if limit and self.usage['totalTokens'] >= limit * 0.8 and not self.usage.get('warned'):
+            self.usage['warned'] = True
+            self.add('app', '已达到 Token 预算的 80%，达到上限后停止发起新复核请求。')
 
     def handle_event(self, ev: dict):
         """把 DSH headless --json 的 run event 转成日志、回答和 token 统计。"""
@@ -2032,8 +2026,11 @@ class RunState:
                 if not self.streamed_text:
                     self.add("stdout", text)
         elif typ == "status":
-            if ev.get("phase") == "step_end" and isinstance(ev.get("usage"), dict):
-                usage = ev["usage"]
+            if ev.get("phase") == "step_end":
+                usage = ev.get('usage') or {}
+                if not usage:
+                    self.add_usage({})
+                    return
                 self.add_usage(usage)
                 def num(key):
                     try:
@@ -2201,6 +2198,9 @@ class Task:
                     u[k] = int(src.get(k) or 0)
                 except (TypeError, ValueError):
                     pass
+            for key in ("phases", "budget", "warned", "missing", "reasoningTokens"):
+                if key in src:
+                    u[key] = src[key]
             t.run.usage = u
             t.run.state = "paused"
             t.run.session_id = str(t.paused.get("session_id") or "")
@@ -2517,7 +2517,8 @@ class Task:
     def usage(self):
         """当前/最近一次运行的 token 统计。"""
         if self.run.state == "running" or self.run.usage.get("steps"):
-            return self.run.usage
+            with self.run.lock:
+                return resources.snapshot(self.run.usage)
         return self.last_usage or self.run.usage
 
     def public(self):
@@ -3246,9 +3247,16 @@ def extract_pdf(path: Path, page_range: str = "", sparse=None):
     if vendor and Path(vendor).exists() and vendor not in sys.path:
         sys.path.insert(0, vendor)
     try:
-        from pypdf import PdfReader
-    except Exception:
+        import pypdf
+    except ImportError:
         return "", 0, [], "pypdf 不可用"
+    path = Path(path)
+    cache = Path(CONFIG.get('work_root') or path.parent).parent / 'cache' / 'pdf' / pypdf.__version__
+    return resources.cached_pdf(path, page_range, sparse, _extract_pdf, cache)
+
+
+def _extract_pdf(path, page_range, sparse):
+    from pypdf import PdfReader
     reader = PdfReader(str(path))
     total = len(reader.pages)
     used, range_warn = parse_page_range(page_range, total)
@@ -3260,10 +3268,8 @@ def extract_pdf(path: Path, page_range: str = "", sparse=None):
             text = ""
         if sparse is not None and len(re.sub(r"扫描全能王|创建|CamScanner|\s", "", text, flags=re.I)) < 30:
             sparse.append(n)
-        if page_range:
+        if page_range or text.strip():
             chunks.append(f"## 第 {n} 页\n{text}")
-        else:
-            chunks.append(text)
     return "\n".join(chunks).strip(), total, used, range_warn
 
 
@@ -3611,7 +3617,7 @@ def analyze_materials(t: Task):
     else:
         lines.append("- 未发现可直接登记的图片，模型仍需核对文档内嵌图与扫描页。")
     lines += ["", "## Markdown/文本数据源（最后读取）"]
-    lines.extend(f"- `{p}`" for p in data_sources) or lines.append("- 无")
+    lines.extend([f"- `{p}`" for p in data_sources] or ["- 无"])
     (t.mat_dir / "材料分析.md").write_text("\n".join(lines) + "\n", "utf-8")
     return analysis
 
@@ -3645,7 +3651,7 @@ WIN_BAD = '\\/:*?"<>|'
 
 
 def clean_outname(name: str) -> str:
-    """把用户填的文件名洗成安全的主文件名（不含扩展名）。空串表示由 AI 自己决定。"""
+    """把用户填的文件名洗成安全的主文件名（不含扩展名）。空串使用默认文件名。"""
     s = (name or "").strip()
     if not s:
         return ""
@@ -3669,221 +3675,9 @@ def out_docx(t: Task, opts: dict) -> Path:
 
 
 def build_prompt(t: Task, opts: dict) -> str:
-    info = t.info
-    course = info.get("course", "").strip()
-    title = info.get("title", "").strip()
-    skill_root = Path(CONFIG["skill_root"])
-    tpl = t.template or None
-    perm = permission_mode(opts)
-    if perm == "danger-full-access":
-        perm_block = """- 本次运行权限：**完全访问**（DSH 命令沙箱和审批已关闭）。
-  如果材料或用户要求使用 MATLAB / Octave 等外部程序，可以实际运行并保留真实输出/图；
-  仍然禁止编造结果，启动失败要如实记录。不要访问 HTTP 接口或操控 ReportWriter。
-"""
-    elif perm == "read-only":
-        perm_block = "- 本次运行权限：只读。不要尝试写文件；这会阻碍报告交付。\n"
-    else:
-        perm_block = ""
-
-    cur = (opts.get("course_key") or "").strip()
-    if cur and cur != "auto":
-        c = next((x for x in COURSES if x["key"] == cur), None)
-    elif cur == "none":
-        c = None
-    else:
-        c = match_course(f"{course} {title}")
-
-    if c:
-        res = (
-            f"- 本次课程资源：**{c['name']}**\n"
-            f"- 课程提示词（先读）：`{skill_root / c['prompt']}`\n"
-            f"- 报告模板 DOCX（排版依据）：`{skill_root / c['template']}`\n"
-        )
-        if c.get("prompt_note"):
-            res += f"- 提示词分支：{c['prompt_note']}\n"
-        if c.get("template_note"):
-            res += f"- 模板说明：{c['template_note']}\n"
-        if c.get("examples") and (skill_root / c["examples"]).exists():
-            res += f"- 完成版实例目录（仅参照版式/语气，禁止照搬数据与结论）：`{skill_root / c['examples']}`\n"
-    else:
-        res = (
-            f"- 课程「{course or '未填写'}」当前**未在本 skill 登记**。\n"
-            f"- 请按 `{skill_root / 'references' / 'general-stem-lab-prompt.md'}` 和 "
-            f"`{skill_root / 'references' / 'common-rules.md'}` 建立符合理工科实验报告逻辑的结构，"
-            f"不要套用单片机/数电/模电等其他课程的固定章节与专业规则。\n"
-            f"- 报告排版以本任务自带封面为基准（A4、页边距上下 2.54cm 左右 3.17cm、"
-            f"正文中文宋体、西文 Times New Roman、一级标题黑体）。\n"
-        )
-    if tpl:
-        res += "- **本任务已上传教师模板：模板的结构与版式优先于上述课程模板。**\n"
-
-    if tpl:
-        template_block = f"""## 二、实验报告模板（教师提供，优先）
-- 模板文件：`{tpl.get('path')}`（{tpl.get('kind') or '模板'}，{tpl.get('size') or ''}）
-- 模板说明：{tpl.get('note') or '—'}
-"""
-        if tpl.get("text"):
-            template_block += f"- 模板大纲/文本副本：`{tpl['text']}`（快速浏览用；实际以模板文件为准）\n"
-        template_block += """
-**模板使用规则（硬要求）：**
-1. 动笔前先读取模板与大纲，梳理章节顺序、标题层级、表格字段、评分项、图表/编号格式。
-2. **教师模板优先于 skill 的课程模板**：结构、章节、表格字段、版式冲突时以教师模板为准；
-   实验事实、专业规则与真实性约束仍按 skill 和材料执行。
-3. 主交付仍以封面 DOCX 为基底：保留第 1 页封面与分节符，从第 2 页开始按模板组织正文；
-   可从模板复制样式、表格、页眉页脚和页面设置，但不要改动封面页和分节符。
-4. 模板若自带封面、姓名/学号栏或签署页：不要复制、不要填写；封面使用 ReportWriter 已生成的页面。
-5. 模板中的占位符、提示语、示例数据必须替换为本次实验内容，**不得照抄模板示例数据**。
-6. 模板要求但材料没有的数据不要编造；留空或写“材料未提供”，并在 `制作说明.md` 里列出。
-7. PDF 模板只能沿用其章节、字段和文字要求，Word 样式按封面文档与通用排版规则处理。
-"""
-    else:
-        template_block = """## 二、实验报告模板
-- 本任务未上传教师模板。按「四、课程资源」中的课程模板与通用规则执行。
-"""
-
-    mat_lines = []
-    for m in t.materials:
-        bits = [m["kind"], m.get("size", "")]
-        if m.get("pages"):
-            bits.append(f"{m['pages']} 页")
-        if m.get("note"):
-            bits.append(m["note"])
-        line = f"- `{m['path']}`（" + "，".join([b for b in bits if b]) + "）"
-        if m.get("text"):
-            line += f"；文本副本：`{m['text']}`"
-        mat_lines.append(line)
-        for img in (m.get("images") or [])[:20]:
-            mat_lines.append(f"    - 关联图片：`{img['path']}`")
-    if not mat_lines:
-        mat_lines = ["- （未添加材料文件，请以用户在提示中粘贴的文字内容为准）"]
-
-    analysis_path = t.mat_dir / "材料分析.md"
-    if not analysis_path.exists():
-        analyze_materials(t)
-    analysis_block = f"""
-## 三点五、材料分析与报告规划（第七次更新）
-- 宿主已先按文件名、文件类型、文档标题提示和页数生成：`{analysis_path}`。
-- 严格按四阶段工作：**A 文件总览 → B 逐张看图并判定正文/附录位置 → C 最后读取 Markdown/文本数据 → D 先写结构规划再写正文**。
-- 文件名和标题提示只能用于定位，不能当作实验事实。图片路由提示必须回到原图确认，无法对应正文证据的图只放附录或制作说明。
-- 先在 `{t.work_dir / '报告结构规划.json'}` 写出可核对的结构规划。规划至少列出每个章节、使用的证据文件/图片、数据表、缺失证据和图表放置位置，再按规划生成 DOCX。
-- Markdown/文本应作为最后的数据层读取，提取实测、理论、误差、公式和用户建议，不要让它覆盖前面确认的图片语义或模板结构。
-- 正文只放与章节直接相关的图。原始扫描页、重复截图和无法确认用途的图片放在“附录：原始证据”并加来源说明。
-"""
-
-    paste = (opts.get("paste_text") or "").strip()
-    paste_block = ""
-    if paste:
-        paste_file = t.mat_dir / "粘贴的实验内容.md"
-        paste_file.write_text(paste, "utf-8")
-        paste_block = (
-            f"\n用户直接粘贴的实验内容（同样已保存到 `{paste_file.relative_to(t.path).as_posix()}`）：\n"
-            "```\n" + paste[:6000] + "\n```\n"
-        )
-
-    replay_mats = [m for m in t.materials if m.get("kind") == "复现"]
-    replay_block = ""
-    if replay_mats:
-        lines = []
-        for m in replay_mats:
-            line = f"- `{m['path']}`" + (f"（{m.get('note')}）" if m.get("note") else "")
-            if m.get("text"):
-                line += f"；文本副本：`{m['text']}`"
-            lines.append(line)
-            for img in (m.get("images") or [])[:20]:
-                lines.append(f"    - 关联图片：`{img['path']}`")
-        replay_block = (
-            "\n## 二点五、自动复现产物（真实运行证据，优先使用）\n"
-            "下列截图 / 日志由 ReportWriter 在本机自动运行实验软件采集，是本次实验**真实发生**的运行结果：\n"
-            + "\n".join(lines)
-            + "\n- 「实验结果 / 运行结果 / 结果分析」**必须**以这些截图与日志为准："
-              "截图插入正文并配图题（图 1、图 2…），串口/控制台日志摘录关键输出进正文；\n"
-              f"- 复现的操作过程按 `复现/复现记录.md` 如实写进「实验步骤」，不要虚构软件操作细节；\n"
-              "- 除这些产物外，**不得编造**任何额外的运行结果、波形或测量值。\n"
-        )
-
-    extra = (opts.get("extra") or "").strip()
-    extra_block = f"\n## 七、教师/用户附加要求（优先）\n{extra}\n" if extra else ""
-
-    timeout_min = max(5, int(int(opts.get("timeout") or CONFIG["timeout"]) / 60))
-
-    want = clean_outname(opts.get("outname") or "")
-    main_docx = out_docx(t, opts)
-    name_block = ""
-    if want:
-        name_block = (
-            f"- **文件名（硬要求）**：主交付必须命名为 `{main_docx.name}`，一字不改，"
-            f"不要加日期、姓名、v1 之类的后缀；`DONE:` 行里也必须是这个文件名。\n"
-        )
-
-    return f"""# 任务：撰写并交付本次实验报告
-
-## 零、你的身份与边界（先读这一段）
-- 你就是这份报告的**作者**，唯一目标：在本目录产出 `输出/{main_docx.name}`（PDF 可选）。
-- 工作目录就是本任务根目录 `{t.path}`，材料 / 封面 / 输出都在这里，**在这里写文件是允许的**。
-- 不要访问任何 HTTP 接口、不要启动或操控「ReportWriter」、不要找本地服务、不要试图提权或在别的目录里找捷径——
-  那些都不是你的任务，只会浪费整轮时间。
-- 某个工具报错（例如 pwsh 报沙箱 ACL 拒绝）时，**换一条路**继续，不要在同一处反复试探：
-  用 write/read 工具直接落盘，或用 `{CONFIG['python']}` 跑 python-docx；完成可核验部分，并列出缺失证据。
-  关键错误原文记进 `制作说明.md` 即可。
-- **暂停规则**：只有确实缺少用户操作、材料或信息、无法继续时，才停止本轮，并**只输出一行**
-  `PAUSE: <需要用户做什么>`，不要输出 DONE。ReportWriter 会暂停，用户补充后继续；
-  能根据现有材料完成的部分先完成，不要因为小的不确定就暂停。
-{perm_block}
-请**先加载 skill `nuist-stem-lab-report`** 并严格按它的工作流程执行（读材料 → 识别课程 → 判断模式 → 选资源 → 提取证据 → 生成 → 导出 → 验收 → 交付）。
-
-## 一、封面（已由「ReportWriter」生成，不要重做）
-- 封面文件：`{t.cover_path}`（A4 纵向；标题「{cover_title(course, title)}」26pt 黑体加粗居中；封面页之后已插入**分节符**）
-- 实验课名称：{course}
-- 实验名称：{title}
-
-**隐私约束（硬要求）**：封面第 1 页里有学生的个人信息（姓名、班级、学号、任课教师、实验日期），
-ReportWriter 刻意**没有**把它们写进本提示词，所以你不需要、也不可以去获取它们：
-- 为了追加正文你可以打开封面 DOCX，但**不要 dump、引用、复述或记录**其中的姓名 / 班级 / 学号 / 任课教师 / 日期；
-- 正文、图题、表注、页眉页脚、致谢、`制作说明.md` 里**一律不得出现**任何个人信息；
-- 也不要写进文档属性（`core_properties` 的作者 / 最后修改者 / 备注等）；
-- 正文提到封面时只写「见封面」，不要抄封面内容；也不要自己编造姓名学号。
-- 教师模板里若含前任学生/示例姓名、学号、签名等个人信息，**不要复制**到正文、表格、页眉页脚或文档属性中。
-
-要求：以该封面 DOCX 为基底，**在分节符之后追加正文**（正文从第 2 页开始），封面页的文字、字号、居中与分页一律不要改动。
-
-{template_block}
-## 三、实验内容材料（唯一的事实来源）
-材料目录：`{t.mat_dir}`
-材料清单：`{t.mat_dir / '材料清单.md'}`
-
-> 模板只决定报告的结构与版式，不是本次实验的事实来源；模板里的示例数据、结论不得当成实测数据。
-
-{chr(10).join(mat_lines)}
-{paste_block}
-{replay_block}
-{analysis_block}
-读取方式：DOCX/PDF 用 `{CONFIG['python']}` + python-docx / pypdf 取文本；PNG/JPG 用 `read_image` 直接看。**先逐个读完材料再动笔**。扫描页按下面清单逐张调用 read_image，逐项核对实验要求与批注。
-{scan_manifest(t)}
-完整报告中按同一工况计算理论值和误差，绘制要求的曲线，重要公式使用原生 OMML。实测、理论、估算、仿真分开。
-
-## 四、课程资源
-{res}
-## 五、输出要求
-- 输出目录：`{t.out_dir}`
-- 主交付：`{t.out_dir / '实验报告.docx'}`（封面 + 正文；正文结构、编号、图表题注按教师模板（如有）、skill 与课程资源）
-{name_block}
-- **PDF 不用你做**：不要调用 Word COM / win32com / docx2pdf / soffice 去转 PDF。
-  本机的 DSH 沙箱里 Word 起不来（报「Word 无法创建工作文件，请检查临时环境变量」，随后卡死十几分钟），
-  这一坑已经踩过，**不要在 Word/PowerShell COM 上浪费任何时间**；软件会在你交付 DOCX 后自己转 PDF。
-- 过程笔记写到 `{t.out_dir / '制作说明.md'}`：材料清单、缺失证据、待用户补充项、版本与命名。**不要把内部提示、占位符、待补说明塞进正式报告正文。**
-- 完成后逐项自检：分页（封面独立第 1 页）、图表编号连续、正文引用一致、无空白页、图片清晰度、字体字号统一。
-  **自检用 python-docx 复读 DOCX 即可，不要打开 Word。**
-- 排版渲染器硬规范：中文正文统一宋体 10.5–11 pt，西文/数字 Times New Roman；一级标题黑体 14 pt，二级标题黑体 12 pt；表格文字不小于 9 pt，表头使用模板主色或浅灰，不使用抢眼的默认蓝色；图片宽度按页面可用宽度自适应，图题与图片保持同页，标题不得孤立在页底，表头跨页重复，长表必要时转横向页面；禁止残留模板提示语、重复章节标题、空白页和不可见占位符。
-- 生成脚本必须采用内容感知的清理和排版，不要按固定段落下标删除模板正文。完成后用 python-docx 检查最小字号、残留提示语、重复标题、图片/图题邻接关系和页数。
-- 最后一行输出：`DONE: <实验报告 docx 的绝对路径>`
-
-## 六、真实性约束
-- 所有步骤、命令、截图、数据、结论都必须能在材料中找到依据；材料里没有的实测值、运行结果、截图**一律不编造**，不要用“预计”“可能”之类的字眼伪装成实测。
-- 实验性质（实物/仿真/结合）材料里说不清时，先按材料能支撑的写法完成，并在 `制作说明.md` 里列出待确认项。
-- 不联网检索；需要理论依据时读 skill 的课程提示词与公开常识。
-- 时间预算约 {timeout_min} 分钟，请先保证交付一份完整可读的 DOCX，再考虑润色。
-{extra_block}
-现在开始。"""
+    course = workflow.choose(COURSES, match_course, t, opts)
+    prompt = workflow.prompt(t, opts, CONFIG, driver_for(opts), course, out_docx(t, opts), _write_docx_template_outline)
+    return prompt + '\n' + scan_manifest(t)
 
 
 def stage_note_skill(t: Task) -> Path | None:
@@ -4516,10 +4310,7 @@ def build_note_prompt(t: Task, opts: dict) -> str:
 - 你现在是临近{exam_type}、需要最高效复习的大学生，目标不是学会整门课，而是用最少时间拿到最高分。
 - **必须严格按 skill `exam-cram-notes` 执行**：
   - skill 目录：`{skill_path}`
-  - 先完整读取 `{skill_path}\\SKILL.md`，再按里面的指引读 `references/workflow.md`、
-    `references/exam-analysis.md`、`references/note-format.md`、`references/diagrams.md` 和模板。
-  - 如果上面的路径在你那边不存在，先在 `D:\\Code\\skills` 下查找 `exam-cram-notes/SKILL.md`；
-    找到后以它为准。
+  - 读取 SKILL.md 与 references/note-format.md。仅在涉及试卷分析、绘图或流程细节时分别补读 exam-analysis.md、diagrams.md 或 workflow.md，已提供的材料和规则无需重读。
 - **这是全自动任务**：不要向用户提问、不要等待确认、不要输出“请提供……”。下面已经给出当前能给出的全部信息；
   缺失的信息按本提示词的约定处理，并写进 `制作说明.md`，然后继续完成。
 - 工作目录就是本任务根目录 `{t.path}`，课件、试卷、输出都在这里；写文件是允许的。
@@ -4555,7 +4346,7 @@ def build_note_prompt(t: Task, opts: dict) -> str:
 {chr(10).join(extras) if extras else '- （无）'}
 
 读取方式：PPTX/DOCX 用 skill 的 `extract_office.py` 或 python 标准库；PDF 用 Python + pypdf 取文字；
-图片用 read_image 直接看。**先逐个读完材料再动笔**，不要只看文件名。
+图片用 read_image 直接看。优先使用宿主已提供的提取文本，仅补读未覆盖的材料和图表。
 {range_block}
 ## 三、必须执行的五阶段工作流
 1. **材料清点与目录大纲**：抽取课件文本，只保留标题层级，整理成 `x / x.x / x.x.x` 目录；
@@ -4651,7 +4442,6 @@ def build_note_resume_prompt(t: Task, opts: dict, reason: str) -> str:
 
 def build_resume_prompt(t: Task, opts: dict, reason: str) -> str:
     """暂停后继续：沿用原 DSH 会话，只补充新增材料和继续要求。"""
-    main_docx = out_docx(t, opts)
     mat_lines = []
     for m in t.materials:
         bits = [m.get("kind", ""), m.get("size", "")]
@@ -4709,9 +4499,7 @@ def build_resume_prompt(t: Task, opts: dict, reason: str) -> str:
 ## 三、继续要求
 - **不要重做**已经完成且正确的章节；只补完缺失内容并统一图表编号。
 - 如果仍然缺少用户操作/材料，继续输出一行 `PAUSE: <需要用户做什么>`，不要输出 DONE。
-- 否则完成报告，最后一行输出：`DONE: {(t.out_dir / main_docx.name).resolve()}`
-- 主交付：`{t.out_dir / main_docx.name}`（封面仍保留，正文从第 2 页开始）
-- 真实记录进度：不要编造新增材料里没有的数据；新增材料不足时写进 `制作说明.md`。
+- 返回完整结构化正文，宿主负责生成文件。缺失的证据标注在 notes 中。
 {extra_block}
 现在继续。"""
 
@@ -4827,6 +4615,7 @@ def scan_manifest(t):
     t.scan_incomplete = False
     lines = []
     rendered = {}
+    fingerprints = set()
     for entry in [*t.materials, t.template]:
         if not entry or not entry.get('scan_pages'):
             continue
@@ -4840,8 +4629,10 @@ def scan_manifest(t):
             pages = rendered[version]
             for number in entry['scan_pages']:
                 page = pages[number - 1].relative_to(t.path).as_posix()
-                if page in t.scan_images:
+                digest = pdf_review.file_version(pages[number - 1])
+                if digest in fingerprints:
                     continue
+                fingerprints.add(digest)
                 t.scan_images.append(page)
                 if entry is not t.template:
                     t.review_scans.append((src.name, number, page))
@@ -4886,6 +4677,8 @@ def normalize_reviews(opts, notes=False, previous=None):
     if model or effort:
         model, effort = drivers.selection(driver_for(opts), dict(model=model, effort=effort), dsh_home())
     settings = dict(content_review=content, review_model=model, review_effort=effort)
+    if 'token_budget' in opts or 'token_budget' in previous:
+        settings['token_budget'] = resources.budget(opts.get('token_budget', previous.get('token_budget')))
     opts.update(settings)
     return settings
 
@@ -4899,13 +4692,27 @@ def finish_report(t, target, opts, env):
     if opts.get('review_model'):
         report.update(model=opts['review_model'], effort=opts.get('review_effort', ''))
 
+    run.phase = '内容复核'
+    run.usage.setdefault('budget', opts.get('token_budget', 0))
+
     def stage(message):
+        if '复查文字' in message:
+            run.phase = '内容修订复查'
+        elif '渲染全部 PDF' in message:
+            run.phase = 'PDF 初检'
+        elif '修订排版' in message:
+            run.phase = '排版修订'
+        elif '重新导出修订版' in message:
+            run.phase = 'PDF 复查'
         run.review_stage = message
         run.add('app', message)
         if run.cancel_requested:
             raise InterruptedError
 
     def ask(workspace, prompt, pages=()):
+        limit = run.usage.get('budget', 0)
+        if limit and run.usage['totalTokens'] >= limit:
+            raise ValueError('已达 Token 预算，后续复核未执行。可提高预算后重新复核')
         driver = report['driver']
         model, effort = report['model'], report['effort']
         if driver != 'dsh':
@@ -5041,7 +4848,7 @@ def export_notes(t, fmt, body):
         if opts['review_pdf'] or opts['content_review']:
             if body.get('driver') and body['driver'] != driver_for(opts):
                 opts.update(model='', effort='', review_model='', review_effort='')
-            for key in ('driver', 'model', 'effort', 'review_model', 'review_effort', 'api_key'):
+            for key in ('driver', 'model', 'effort', 'review_model', 'review_effort', 'api_key', 'token_budget'):
                 if key in body:
                     opts[key] = body[key]
             try:
@@ -5057,14 +4864,16 @@ def export_notes(t, fmt, body):
         run.started = datetime.now().isoformat(timespec='seconds')
         run.state = 'running'
         run.review_stage = '准备整合复习笔记'
-        run.usage.update(t.usage())
+        run.usage.update(resources.snapshot(t.usage()))
+        run.usage['budget'] = opts.get('token_budget', 0)
+        run.usage.pop('warned', None)
         run.lines = list(t.run.lines)
         if key:
             run.redact.append(key)
         if 'content_review' in body:
             t.opts['content_review'] = opts['content_review']
         if opts['review_pdf'] or opts['content_review']:
-            for name in ('driver', 'model', 'effort', 'review_model', 'review_effort'):
+            for name in ('driver', 'model', 'effort', 'review_model', 'review_effort', 'token_budget'):
                 if name in opts:
                     t.opts[name] = opts[name]
         t.run = run
@@ -5102,6 +4911,7 @@ def start_run(t: Task, opts: dict, resume: bool = False) -> dict:
 
 
 def _start_run(t, opts, resume):
+    opts['token_budget'] = resources.budget(opts.get('token_budget', t.opts.get('token_budget', 0)))
     # Refresh the deterministic material map for old tasks as well as new ones.
     # It is intentionally created before any driver prompt is assembled.
     try:
@@ -5146,10 +4956,6 @@ def _start_run(t, opts, resume):
                 prompt = prompt.replace('read_image', 'view_image')
             if driver == 'workbuddy':
                 prompt = prompt.replace('read_image', 'Read').replace('写文件是允许的', '仅允许读取材料')
-        elif driver in ('codex', 'workbuddy'):
-            course = workflow.choose(COURSES, match_course, t, opts)
-            prompt = workflow.prompt(t, opts, CONFIG, driver, course, out_docx(t, opts), _write_docx_template_outline)
-            prompt += chr(10) + scan_manifest(t)
         else:
             prompt = build_prompt(t, opts)
         prompt_path = t.path / "任务说明.md"
@@ -5159,12 +4965,18 @@ def _start_run(t, opts, resume):
             prompt += '\n请逐页查看以下扫描材料，仅使用所选范围。\n' + scans
     if t.is_note:
         prompt += '\n请在制作说明中列出所选章节与来源页、真题统计依据或估算方法，逐项核对公式条件、单位、例题答案及附录。无试卷时星级仅表示估算的复习优先级，图例使用“重点掌握、优先、常规、了解、选读”，不得写成必考或历史考频。不要在正文保留待填提示。'
-    if t.is_note and driver != 'dsh':
+    if t.is_note and not resume:
         prompt += workflow.note_delivery_prompt(t, driver)
-    elif not t.is_note and driver != 'workbuddy':
-        prompt += workflow.HOST_FALLBACK
+    elif not t.is_note and resume:
+        prompt += workflow.HOST_REPORT
     if not t.is_note:
         prompt += content_review.WRITING_RULES
+        if any(m.get('kind') == '复现' for m in t.materials):
+            prompt += '优先使用复现截图和运行日志，引用图号、操作记录及关键输出。'
+        if driver == 'dsh':
+            prompt += '确需人工补充材料才能继续时允许只返回一行 PAUSE: 原因。'
+        if perm == 'danger-full-access':
+            prompt += '允许按用户要求运行 MATLAB 等实验计算程序，结果如实记录，宿主负责报告排版。'
     prompt_path.write_text(prompt, "utf-8")
     t.work_dir.mkdir(parents=True, exist_ok=True)
     if t.is_note:
@@ -5187,6 +4999,7 @@ def _start_run(t, opts, resume):
     if resume:
         t.run.session_id = resume_session
         t.run.usage = base_usage or dict(t.run.usage)
+    t.run.usage['budget'] = opts.get('token_budget', 0)
     t.run.state = "running"
     t.run.started = datetime.now().isoformat(timespec="seconds")
     t.run.prompt_path = str(prompt_path)
@@ -5328,11 +5141,8 @@ def _start_run(t, opts, resume):
             try:
                 if t.run.event_failed or not t.run.wb_success:
                     raise ValueError('WorkBuddy 未完成本轮生成')
-                if t.is_note:
-                    t.run.answer = t.run.wb_text
-                    t.run.wb_text = ''
-                else:
-                    workflow.wb_document(t, t.run.wb_text, out_docx(t, opts))
+                t.run.answer = t.run.wb_text
+                t.run.wb_text = ''
             except Exception as exc:
                 t.run.add('error', f'WorkBuddy 排版失败：{exc}')
                 code = 1
@@ -5364,12 +5174,13 @@ def _start_run(t, opts, resume):
             has_output = note_has_deliverable(t, previous)
         else:
             dm = re.search(r"DONE:\s*(.+?\.docx)", t.run.answer)
-            if code == 0 and t.run.answer.strip().startswith('HOST_DOCX:') and not t.run.cancel_requested:
+            if code == 0 and not (resume and dm) and not t.run.pause_requested and not t.run.answer.strip().startswith('PAUSE:'):
                 try:
-                    workflow.wb_document(t, t.run.answer.rsplit('HOST_DOCX:', 1)[1], out_docx(t, opts))
+                    workflow.render_report(t, t.run.answer, out_docx(t, opts))
+                    t.run.answer = f'DONE: {out_docx(t, opts)}'
                     t.run.add('app', '已使用结构化正文完成本地排版')
                 except Exception as exc:
-                    code = 1
+                    code = t.run.exit_code = 1
                     t.run.add('error', f'本地排版失败：{exc}')
             current = report_files(t)
             changed = [path for path in current if current[path] != previous.get(path)]
@@ -5479,6 +5290,7 @@ def save_run_log(t: Task):
     body = "\n".join(f"[{s}] {txt}" for _, s, txt in lines)
     u = t.run.usage
     if u.get("steps"):
+        body += "\n[phases] " + json.dumps(u.get('phases', {}), ensure_ascii=False)
         body += (f"\n[usage] input={u.get('inputTokens', 0)} output={u.get('outputTokens', 0)} "
                  f"cache_read={u.get('cacheReadTokens', 0)} cache_write={u.get('cacheWriteTokens', 0)} "
                  f"total={u.get('totalTokens', 0)} steps={u.get('steps', 0)}")

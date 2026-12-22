@@ -817,6 +817,8 @@ textarea { resize: vertical; line-height: 1.6; }
   font-size: 12px;
   line-height: 1.7;
 }
+.token-line summary { cursor: pointer; font-weight: 600; }
+.token-line .budget-warning { color: #984209; }
 .token-line b { color: var(--ink); font-weight: 600; }
 .token-line .token-total { color: var(--blue); font-weight: 700; }
 

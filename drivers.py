@@ -7,6 +7,7 @@ import re
 import shutil
 
 import base64
+import hashlib
 
 WB = Path.home() / ".workbuddy"
 LEVELS = ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -196,6 +197,7 @@ def wb_input(task, prompt, model, run):
     rows, _ = catalog("workbuddy", None)
     vision = next((m["images"] for m in rows if m["id"] == model), None)
     seen = set()
+    hashes = set()
     total = 0
     scans = [{'path': path} for path in getattr(task, 'scan_images', [])]
     for material in [*task.materials, *scans]:
@@ -208,6 +210,13 @@ def wb_input(task, prompt, model, run):
                 not in (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
             ):
                 continue
+            try:
+                digest = hashlib.sha256(path.read_bytes()).digest()
+            except OSError:
+                digest = None
+            if digest and digest in hashes:
+                continue
+            hashes.add(digest)
             seen.add(path)
             if vision is False or total >= 12 * 1024 * 1024 or len(seen) > 20:
                 continue
@@ -246,7 +255,7 @@ def wb_completed(run, code):
     return code in (0, 0xC0000409) and run.wb_success and not run.event_failed and bool(run.wb_text)
 
 
-def wb_event(run, line, model):
+def wb_event(run, line, model, meter=None):
     try:
         event = json.loads(line)
     except ValueError:
@@ -266,6 +275,15 @@ def wb_event(run, line, model):
                 run.wb_text = block.get("text", "")
         run.add("stdout", "WorkBuddy 正在处理材料…")
     if kind == "result":
+        usage = event.get('usage')
+        target = meter or run
+        if isinstance(usage, dict) and usage:
+            target.add_usage(usage, 'workbuddy')
+        elif isinstance(event.get('modelUsage'), dict) and event['modelUsage']:
+            for value in event['modelUsage'].values():
+                target.add_usage(value, 'workbuddy')
+        else:
+            target.add_usage({}, 'workbuddy')
         if event.get("is_error") or event.get("subtype") != "success":
             run.event_failed = True
             run.add(
