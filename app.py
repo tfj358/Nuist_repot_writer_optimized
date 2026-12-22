@@ -3503,7 +3503,121 @@ def write_note_manifest(t: Task):
     (t.mat_dir / "材料清单.md").write_text("\n".join(lines), "utf-8")
 
 
+def _material_title_hints(t: Task, m: dict) -> list[str]:
+    """Extract cheap, deterministic title hints before asking a model to read the material."""
+    hints = []
+    name = Path(str(m.get("name") or m.get("path") or "")).stem
+    if name:
+        hints.append(name)
+    rel = m.get("text") or ""
+    if rel:
+        fp = (t.path / rel).resolve()
+        if fp.is_file():
+            try:
+                lines = fp.read_text("utf-8-sig", errors="replace").splitlines()
+                for line in lines[:40]:
+                    clean = re.sub(r"^[#>*\-\s]+", "", line).strip()
+                    clean = re.sub(r"\s+", " ", clean)
+                    if clean and len(clean) >= 2 and clean not in hints:
+                        hints.append(clean[:100])
+                    if len(hints) >= 5:
+                        break
+            except OSError:
+                pass
+    return hints[:5]
+
+
+def _image_role_hint(name: str, parent: str = "") -> tuple[str, str]:
+    """Classify an image conservatively from its name and source folder.
+
+    This is a routing hint only. The model must still inspect the original image.
+    """
+    text = f"{name} {parent}".lower()
+    groups = [
+        ("circuit", ("电路", "原理图", "schematic", "circuit", "multisim", "仿真"), "优先放入实验电路/原理或设计部分"),
+        ("waveform", ("波形", "示波", "osc", "wave", "频响", "幅频", "相频"), "优先放入实验结果，配合测量条件和图题"),
+        ("data", ("数据", "表", "table", "测量", "记录", "result"), "优先放入实验数据及处理"),
+        ("setup", ("装置", "接线", "实物", "setup", "breadboard", "实验图"), "优先放入实验装置/步骤，无法确认时放附录"),
+        ("screenshot", ("截图", "screen", "仿真", "simulation", "软件"), "优先放入仿真或结果，需由模型核对画面内容"),
+    ]
+    for role, keys, placement in groups:
+        if any(k in text for k in keys):
+            return role, placement
+    return "unknown", "先读图确认用途；无法与正文证据对应时放入附录"
+
+
+def analyze_materials(t: Task):
+    """Create a compact, ordered material map for all report drivers.
+
+    The map deliberately separates document metadata, image routing hints, and
+    Markdown/data sources. It never turns a filename into an experimental fact.
+    """
+    rows, images, data_sources = [], [], []
+    entries = [m for m in t.materials if isinstance(m, dict)]
+    for index, m in enumerate(entries, 1):
+        path = str(m.get("path") or m.get("name") or "")
+        ext = Path(path).suffix.lower()
+        row = {
+            "order": index,
+            "file": path,
+            "filename_title_hints": _material_title_hints(t, m),
+            "kind": m.get("kind", ""),
+            "pages": m.get("pages"),
+            "note": m.get("note", ""),
+            "phase": "data_last" if ext in TEXT_EXT or ext in ENG_TEXT_EXT else "document_overview",
+        }
+        rows.append(row)
+        if ext in TEXT_EXT or ext in ENG_TEXT_EXT:
+            data_sources.append(path)
+        for img in m.get("images") or []:
+            ipath = str(img.get("path") or img.get("name") or "")
+            role, placement = _image_role_hint(ipath, path)
+            images.append({
+                "source": path, "file": ipath, "role_hint": role,
+                "placement_hint": placement, "size": img.get("size", ""),
+                "must_inspect_original": True,
+            })
+        if ext in IMG_EXT:
+            role, placement = _image_role_hint(path)
+            images.append({
+                "source": path, "file": path, "role_hint": role,
+                "placement_hint": placement, "size": m.get("size", ""),
+                "must_inspect_original": True,
+            })
+    analysis = {
+        "version": 1,
+        "order": ["document_overview", "image_semantic_review", "data_last", "report_plan"],
+        "task": {"course": t.info.get("course", ""), "title": t.info.get("title", "")},
+        "documents": rows,
+        "images": images,
+        "markdown_or_text_sources": data_sources,
+        "rules": [
+            "文件名和大标题只用于快速定位，不能单独作为实验事实",
+            "每张图片必须先查看原图，确认内容、工况和可放置章节",
+            "Markdown/文本材料最后读取，主要用于补充数据、公式和用户建议",
+            "与正文没有明确证据关系的图片放入附录或制作说明，不强行塞入正文",
+        ],
+    }
+    out = t.mat_dir / "材料分析.json"
+    out.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), "utf-8")
+    lines = ["# 材料分析（第七次更新）", "", "## 推荐读取顺序", "1. 先读文件名、文档大标题和页数，建立实验主题。", "2. 再逐张查看原图，确认图片语义和正文/附录位置。", "3. 最后读取 Markdown/文本，接入数据、公式和建议。", "4. 基于上述结果先写报告结构规划，再生成正文。", "", "## 文档总览"]
+    for r in rows:
+        hints = "；".join(r["filename_title_hints"]) or "未提取到标题提示"
+        lines.append(f"- {r['file']} | {r['kind']} | 标题提示：{hints} | 阶段：{r['phase']}")
+    lines += ["", "## 图片路由提示"]
+    if images:
+        for i, item in enumerate(images, 1):
+            lines.append(f"- 图{i} `{item['file']}` | {item['role_hint']} | {item['placement_hint']} | 必须看原图")
+    else:
+        lines.append("- 未发现可直接登记的图片，模型仍需核对文档内嵌图与扫描页。")
+    lines += ["", "## Markdown/文本数据源（最后读取）"]
+    lines.extend(f"- `{p}`" for p in data_sources) or lines.append("- 无")
+    (t.mat_dir / "材料分析.md").write_text("\n".join(lines) + "\n", "utf-8")
+    return analysis
+
+
 def write_manifest(t: Task):
+    analyze_materials(t)
     if t.is_note:
         return write_note_manifest(t)
     lines = ["# 材料清单", "", f"任务：{t.info.get('course','')} / {t.info.get('title','')}",
@@ -3643,6 +3757,19 @@ def build_prompt(t: Task, opts: dict) -> str:
     if not mat_lines:
         mat_lines = ["- （未添加材料文件，请以用户在提示中粘贴的文字内容为准）"]
 
+    analysis_path = t.mat_dir / "材料分析.md"
+    if not analysis_path.exists():
+        analyze_materials(t)
+    analysis_block = f"""
+## 三点五、材料分析与报告规划（第七次更新）
+- 宿主已先按文件名、文件类型、文档标题提示和页数生成：`{analysis_path}`。
+- 严格按四阶段工作：**A 文件总览 → B 逐张看图并判定正文/附录位置 → C 最后读取 Markdown/文本数据 → D 先写结构规划再写正文**。
+- 文件名和标题提示只能用于定位，不能当作实验事实。图片路由提示必须回到原图确认，无法对应正文证据的图只放附录或制作说明。
+- 先在 `{t.work_dir / '报告结构规划.json'}` 写出可核对的结构规划。规划至少列出每个章节、使用的证据文件/图片、数据表、缺失证据和图表放置位置，再按规划生成 DOCX。
+- Markdown/文本应作为最后的数据层读取，提取实测、理论、误差、公式和用户建议，不要让它覆盖前面确认的图片语义或模板结构。
+- 正文只放与章节直接相关的图。原始扫描页、重复截图和无法确认用途的图片放在“附录：原始证据”并加来源说明。
+"""
+
     paste = (opts.get("paste_text") or "").strip()
     paste_block = ""
     if paste:
@@ -3729,6 +3856,7 @@ ReportWriter 刻意**没有**把它们写进本提示词，所以你不需要、
 {chr(10).join(mat_lines)}
 {paste_block}
 {replay_block}
+{analysis_block}
 读取方式：DOCX/PDF 用 `{CONFIG['python']}` + python-docx / pypdf 取文本；PNG/JPG 用 `read_image` 直接看。**先逐个读完材料再动笔**。扫描页按下面清单逐张调用 read_image，逐项核对实验要求与批注。
 {scan_manifest(t)}
 完整报告中按同一工况计算理论值和误差，绘制要求的曲线，重要公式使用原生 OMML。实测、理论、估算、仿真分开。
@@ -3745,6 +3873,8 @@ ReportWriter 刻意**没有**把它们写进本提示词，所以你不需要、
 - 过程笔记写到 `{t.out_dir / '制作说明.md'}`：材料清单、缺失证据、待用户补充项、版本与命名。**不要把内部提示、占位符、待补说明塞进正式报告正文。**
 - 完成后逐项自检：分页（封面独立第 1 页）、图表编号连续、正文引用一致、无空白页、图片清晰度、字体字号统一。
   **自检用 python-docx 复读 DOCX 即可，不要打开 Word。**
+- 排版渲染器硬规范：中文正文统一宋体 10.5–11 pt，西文/数字 Times New Roman；一级标题黑体 14 pt，二级标题黑体 12 pt；表格文字不小于 9 pt，表头使用模板主色或浅灰，不使用抢眼的默认蓝色；图片宽度按页面可用宽度自适应，图题与图片保持同页，标题不得孤立在页底，表头跨页重复，长表必要时转横向页面；禁止残留模板提示语、重复章节标题、空白页和不可见占位符。
+- 生成脚本必须采用内容感知的清理和排版，不要按固定段落下标删除模板正文。完成后用 python-docx 检查最小字号、残留提示语、重复标题、图片/图题邻接关系和页数。
 - 最后一行输出：`DONE: <实验报告 docx 的绝对路径>`
 
 ## 六、真实性约束
@@ -4972,6 +5102,12 @@ def start_run(t: Task, opts: dict, resume: bool = False) -> dict:
 
 
 def _start_run(t, opts, resume):
+    # Refresh the deterministic material map for old tasks as well as new ones.
+    # It is intentionally created before any driver prompt is assembled.
+    try:
+        analyze_materials(t)
+    except Exception:
+        log("材料分析生成失败\n" + traceback.format_exc())
     driver = driver_for(opts)
     label = DRIVER_LABELS[driver]
     model, effort = drivers.selection(driver, opts, dsh_home())

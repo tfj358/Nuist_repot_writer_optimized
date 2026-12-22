@@ -9,6 +9,8 @@ HOST_FALLBACK = """
 此时最终答复只写 HOST_DOCX: 后跟一个 JSON 对象，填入完整报告，不要包含封面信息。示例格式如下
 {"blocks":[{"type":"heading","text":"一、标题"},{"type":"paragraph","text":"正文"},{"type":"table","caption":"表1 标题","rows":[["列1","列2"],["值1","值2"]]},{"type":"image","path":"材料/原图.png","caption":"图1 图题"}],"notes":"制作说明及待确认项","figures":"图片证据笔记"}。
 按实际材料增删内容块。成功生成 DOCX 时按原流程回复 DONE。
+
+宿主排版约束：先按“材料/材料分析.md”完成文件总览和图片路由，再读取 Markdown 数据，先规划章节再写 blocks。中文正文使用宋体 10.5–11 pt，标题使用黑体，表格文字不小于 9 pt。图片宽度按可用页面宽度自适应，图片和图题保持同页，长表重复表头或转横向页。宿主必须检查并移除模板提示语、重复标题、空白页和残留占位符。
 """
 
 
@@ -62,6 +64,8 @@ def prompt(t, opts, config, driver, course, target, outline):
         "附加要求": opts.get("extra", ""),
         "输出": target.relative_to(t.path).as_posix(),
         "图片笔记": "图片证据笔记.md",
+        "材料分析": "材料/材料分析.md",
+        "结构规划": "work/报告结构规划.json",
         "制作说明": "输出/制作说明.md",
         "权限": opts.get("permission_mode", "workspace-write"),
     }
@@ -113,6 +117,9 @@ def prompt(t, opts, config, driver, course, target, outline):
         course.get("supplement"),
     ]
     sources = [root / rel for rel in refs if rel]
+    analysis = t.mat_dir / "材料分析.md"
+    if analysis.is_file():
+        sources.insert(0, analysis)
     for entry in [t.template or {}, *records]:
         rel = entry.get("text") or entry.get("path")
         if rel and Path(rel).suffix.lower() in (".txt", ".md", ".csv"):
@@ -122,7 +129,10 @@ def prompt(t, opts, config, driver, course, target, outline):
     if data.get("排版参考"):
         sources.append(t.path / data["排版参考"])
     embedded = set()
-    for path in dict.fromkeys(sources):
+    sources = sorted(dict.fromkeys(sources), key=lambda p: (p.suffix.lower() in (".md", ".markdown", ".txt", ".csv"), str(p).lower()))
+    if analysis.is_file():
+        sources = [analysis] + [p for p in sources if p != analysis]
+    for path in sources:
         if (
             path.is_file()
             and path.stat().st_size < 50000
@@ -146,7 +156,7 @@ def prompt(t, opts, config, driver, course, target, outline):
     tool = "view_image" if driver == "codex" else "read_image"
     return (
         head
-        + f"""读取图片用 {tool} 或可用的看图工具。Windows PowerShell 使用 & '{config["python"]}' 执行 UTF-8 脚本，可用 python-docx、Pillow 和 pypdf。以封面.docx 为基底，保留第一节和分节符，在第二页追加正文。禁止输出、抄录或记录个人字段，不复制旧封面和文档属性。按清单指定路径保存主 DOCX 和制作说明，涉及实验图片时另写图片证据笔记。复读文档检查内容。完成时回复 DONE: 文档绝对路径。"""
+        + f"""读取图片用 {tool} 或可用的看图工具。Windows PowerShell 使用 & '{config["python"]}' 执行 UTF-8 脚本，可用 python-docx、Pillow 和 pypdf。先读取 `材料/材料分析.md`，再按 A 文件总览、B 逐张看图、C 最后读取 Markdown/文本、D 写 `work/报告结构规划.json` 的顺序工作。每张图都要登记正文章节或附录位置。以封面.docx 为基底，保留第一节和分节符，在第二页追加正文。禁止输出、抄录或记录个人字段，不复制旧封面和文档属性。按清单指定路径保存主 DOCX 和制作说明，涉及实验图片时另写图片证据笔记。排版必须统一中文宋体 10.5–11 pt、标题黑体、表格不小于 9 pt，图题与图保持同页，避免模板残留和空白页。复读文档检查内容与版式。完成时回复 DONE: 文档绝对路径。"""
     )
 
 
@@ -172,6 +182,22 @@ def wb_document(t, raw, target):
 
     obj = parse_report(raw)
     doc = Document(t.cover_path)
+    # Establish a predictable renderer contract before adding model blocks.
+    # This prevents the host path from inheriting tiny/default table fonts.
+    for name, font_name, size, bold in (
+        ("Normal", "宋体", 10.5, False),
+        ("Heading 1", "黑体", 14, True),
+        ("Heading 2", "黑体", 12, True),
+        ("Caption", "宋体", 9.5, False),
+    ):
+        try:
+            style = doc.styles[name]
+            style.font.name = font_name
+            style.font.size = Pt(size)
+            style.font.bold = bold
+            style._element.rPr.rFonts.set(qn("w:eastAsia"), font_name)
+        except Exception:
+            pass
     allowed = {
         (t.path / m["path"]).resolve()
         for mat in t.materials
@@ -217,6 +243,16 @@ def wb_document(t, raw, target):
             for row in b["rows"]:
                 for cell, value in zip(table.add_row().cells, row):
                     cell.text = str(value)
+                    for p in cell.paragraphs:
+                        for run in p.runs:
+                            run.font.name = "Times New Roman"
+                            run.font.size = Pt(9)
+                            run._element.rPr.rFonts.set(qn("w:eastAsia"), "宋体")
+            # Keep a table from splitting immediately after its caption when it fits.
+            if table.rows:
+                for cell in table.rows[0].cells:
+                    for p in cell.paragraphs:
+                        p.paragraph_format.keep_with_next = True
         elif typ in ("heading", "paragraph"):
             paragraph(b["text"], "Heading 1" if typ == "heading" else "Normal")
         else:
