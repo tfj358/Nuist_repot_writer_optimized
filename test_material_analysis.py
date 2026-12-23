@@ -45,6 +45,8 @@ class MaterialAnalysisTests(unittest.TestCase):
         self.assertEqual(self.task.materials[0]["image_hint"], "工程图样")
         app.apply_material_preset(self.task, "data")
         self.assertEqual(self.task.materials[0]["role"], "task")
+        app.apply_material_preset(self.task, "engineering")
+        self.assertEqual([m["role"] for m in self.task.materials], ["task", "image"])
 
     def test_layout_profiles_are_course_specific(self):
         self.assertEqual(app.workflow.layout_profile("工程制图")['body_pt'], 12)

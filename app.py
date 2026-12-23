@@ -1150,7 +1150,7 @@ def apply_material_preset(t: "Task", preset: str) -> list:
     """Apply a stable order preset without changing uploaded files."""
     groups = {
         "report": ("task", "template", "image", "data", "extra"),
-        "engineering": ("task", "template", "image", "data", "extra"),
+        "engineering": ("task", "template", "image", "extra", "data"),
         "data": ("task", "data", "image", "template", "extra"),
     }
     sequence = groups.get(str(preset or "report"), groups["report"])
