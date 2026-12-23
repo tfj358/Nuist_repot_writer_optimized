@@ -172,6 +172,13 @@
         <textarea id="pasteText" rows="4"
           placeholder="也可以直接粘贴实验要求 / 操作步骤 / 命令输出；支持 Ctrl+V 粘贴截图或文件（会和材料一起交给所选模型）"></textarea>
       </div>
+      <div class="material-orderbar">
+        <span class="muted small">读取顺序</span>
+        <button class="btn ghost tiny" data-material-preset="report">实验报告</button>
+        <button class="btn ghost tiny" data-material-preset="engineering">工程制图</button>
+        <button class="btn ghost tiny" data-material-preset="data">数据优先</button>
+        <span class="muted small material-orderhint">可拖动材料，也可给图片填写用途</span>
+      </div>
       <ul class="mats" id="matList"></ul>
       <div class="warn-line" id="matWarn" hidden></div>
     </section>

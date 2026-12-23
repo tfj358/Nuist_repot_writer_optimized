@@ -479,6 +479,17 @@ html, body {
 textarea { resize: vertical; line-height: 1.6; }
 
 /* ---------------- 材料列表 ---------------- */
+.material-orderbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 12px; padding: 9px 10px; border: 1px solid var(--line);
+  border-radius: 10px; background: #f8fafc;
+}
+.material-orderhint { margin-left: auto; }
+.btn.tiny { padding: 3px 7px; font-size: 11px; }
+.mat-group-title {
+  list-style: none; padding: 8px 4px 2px; color: var(--ink-2);
+  font-size: 12px; font-weight: 700;
+}
 .mats { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 
 .mat {
@@ -502,6 +513,10 @@ textarea { resize: vertical; line-height: 1.6; }
 .mat .meta { min-width: 0; flex: 1; }
 .mat .nm { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mat .sub { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+.mat-controls { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.mat-role, .mat-image-hint { font-size: 11px; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; background: white; color: var(--ink-2); }
+.mat-image-hint { min-width: min(290px, 70vw); }
+.mat.dragging { opacity: .45; border-style: dashed; }
 .mat .del { color: var(--ink-3); cursor: pointer; border: none; background: none; font-size: 16px; }
 .mat .del:hover { color: var(--red); }
 

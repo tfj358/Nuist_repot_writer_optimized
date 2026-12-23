@@ -1063,6 +1063,105 @@ COURSES = [
     },
 ]
 
+MATERIAL_ROLE_LABELS = {
+    "task": "任务要求",
+    "template": "模板",
+    "image": "图片证据",
+    "data": "数据记录",
+    "extra": "补充说明",
+}
+MATERIAL_ROLE_ORDER = tuple(MATERIAL_ROLE_LABELS)
+
+
+def default_material_role(entry: dict) -> str:
+    """Choose a safe legacy role without changing the material itself."""
+    kind = str((entry or {}).get("kind") or "")
+    suffix = Path(str((entry or {}).get("path") or "")).suffix.lower()
+    if kind == "图片" or suffix in IMG_EXT:
+        return "image"
+    if kind in ("文本", "Markdown") or suffix in TEXT_EXT or suffix in ENG_TEXT_EXT:
+        return "data"
+    if kind in ("PDF", "Word", "PPT"):
+        return "task"
+    return "extra"
+
+
+def normalize_materials(t: "Task") -> list:
+    """Backfill ordering metadata while preserving old task JSON fields."""
+    if t.is_note:
+        return list(t.materials)
+    changed = False
+    for index, entry in enumerate(t.materials):
+        if not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        if role not in MATERIAL_ROLE_ORDER:
+            entry["role"] = default_material_role(entry)
+            changed = True
+        try:
+            order = int(entry.get("order"))
+        except (TypeError, ValueError):
+            entry["order"] = index
+            changed = True
+        if "image_hint" not in entry:
+            entry["image_hint"] = ""
+            changed = True
+    return sorted(
+        [m for m in t.materials if isinstance(m, dict)],
+        key=lambda m: (int(m.get("order", 0)), str(m.get("name", "")).lower()),
+    )
+
+
+def ordered_materials(t: "Task") -> list:
+    return normalize_materials(t)
+
+
+def apply_material_order(t: "Task", items: list) -> list:
+    """Persist the user-selected five-group order and image hints."""
+    by_path = {str(m.get("path")): m for m in t.materials if isinstance(m, dict)}
+    seen = set()
+    for index, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        material = by_path.get(path)
+        if not material or path in seen:
+            continue
+        role = str(item.get("role") or material.get("role") or default_material_role(material))
+        if role not in MATERIAL_ROLE_ORDER:
+            role = default_material_role(material)
+        material["role"] = role
+        material["order"] = index
+        if material.get("kind") == "图片" or Path(path).suffix.lower() in IMG_EXT:
+            material["image_hint"] = str(item.get("image_hint") or "").strip()[:200]
+        seen.add(path)
+    # Keep newly added or omitted legacy materials after the submitted list.
+    tail = [m for m in t.materials if isinstance(m, dict) and str(m.get("path")) not in seen]
+    start = len(seen)
+    for offset, material in enumerate(tail):
+        material.setdefault("role", default_material_role(material))
+        material.setdefault("image_hint", "")
+        material["order"] = start + offset
+    t.materials = ordered_materials(t)
+    return t.materials
+
+
+def apply_material_preset(t: "Task", preset: str) -> list:
+    """Apply a stable order preset without changing uploaded files."""
+    groups = {
+        "report": ("task", "template", "image", "data", "extra"),
+        "engineering": ("task", "template", "image", "data", "extra"),
+        "data": ("task", "data", "image", "template", "extra"),
+    }
+    sequence = groups.get(str(preset or "report"), groups["report"])
+    mats = ordered_materials(t)
+    ranked = {role: index for index, role in enumerate(sequence)}
+    mats.sort(key=lambda m: (ranked.get(m.get("role"), len(sequence)), int(m.get("order", 0))))
+    for index, material in enumerate(mats):
+        material["order"] = index
+    t.materials = mats
+    return t.materials
+
 
 def match_course(text: str):
     t = (text or "").strip().lower()
@@ -2522,6 +2621,7 @@ class Task:
         return self.last_usage or self.run.usage
 
     def public(self):
+        materials = ordered_materials(self)
         if self.is_note:
             files = self.note_files()
         else:
@@ -2547,7 +2647,7 @@ class Task:
             "cover": (str(self.cover_path) if self.cover_path.exists()
                       and not self.is_note else None),
             "cover_template": self.cover_template or None,
-            "materials": self.materials,
+            "materials": materials,
             "template": self.template,
             "files": files,
             "note_dir": str(self.note_dir) if self.is_note else None,
@@ -2998,6 +3098,9 @@ def _ingest_loose_file(t: Task, f: Path, warn: list, depth: int = 0,
         "text": "",
         "pages": None,
         "images": [],
+        "role": default_material_role({"kind": kind, "path": dst.name}),
+        "order": len(t.materials),
+        "image_hint": "",
     }
     try:
         if ext in ARCHIVE_EXT and depth <= 3:
@@ -3559,7 +3662,7 @@ def analyze_materials(t: Task):
     Markdown/data sources. It never turns a filename into an experimental fact.
     """
     rows, images, data_sources = [], [], []
-    entries = [m for m in t.materials if isinstance(m, dict)]
+    entries = ordered_materials(t)
     for index, m in enumerate(entries, 1):
         path = str(m.get("path") or m.get("name") or "")
         ext = Path(path).suffix.lower()
@@ -3568,12 +3671,15 @@ def analyze_materials(t: Task):
             "file": path,
             "filename_title_hints": _material_title_hints(t, m),
             "kind": m.get("kind", ""),
+            "group": (NOTE_ROLE_LABELS.get(m.get("role"), "补充材料") if t.is_note
+                      else MATERIAL_ROLE_LABELS.get(m.get("role"), "补充说明")),
+            "image_hint": m.get("image_hint", ""),
             "pages": m.get("pages"),
             "note": m.get("note", ""),
-            "phase": "data_last" if ext in TEXT_EXT or ext in ENG_TEXT_EXT else "document_overview",
+            "phase": m.get("read_phase") or ("data_last" if ext in TEXT_EXT or ext in ENG_TEXT_EXT else "document_overview"),
         }
         rows.append(row)
-        if ext in TEXT_EXT or ext in ENG_TEXT_EXT:
+        if (ext in TEXT_EXT or ext in ENG_TEXT_EXT) and m.get("role") == "data":
             data_sources.append(path)
         for img in m.get("images") or []:
             ipath = str(img.get("path") or img.get("name") or "")
@@ -3581,6 +3687,7 @@ def analyze_materials(t: Task):
             images.append({
                 "source": path, "file": ipath, "role_hint": role,
                 "placement_hint": placement, "size": img.get("size", ""),
+                "user_hint": m.get("image_hint", ""),
                 "must_inspect_original": True,
             })
         if ext in IMG_EXT:
@@ -3588,11 +3695,12 @@ def analyze_materials(t: Task):
             images.append({
                 "source": path, "file": path, "role_hint": role,
                 "placement_hint": placement, "size": m.get("size", ""),
+                "user_hint": m.get("image_hint", ""),
                 "must_inspect_original": True,
             })
     analysis = {
         "version": 1,
-        "order": ["document_overview", "image_semantic_review", "data_last", "report_plan"],
+        "order": ["user_material_order", "image_semantic_review", "report_plan"],
         "task": {"course": t.info.get("course", ""), "title": t.info.get("title", "")},
         "documents": rows,
         "images": images,
@@ -3600,23 +3708,24 @@ def analyze_materials(t: Task):
         "rules": [
             "文件名和大标题只用于快速定位，不能单独作为实验事实",
             "每张图片必须先查看原图，确认内容、工况和可放置章节",
-            "Markdown/文本材料最后读取，主要用于补充数据、公式和用户建议",
+            "数据记录组中的 Markdown/文本最后读取，主要用于补充数据、公式和用户建议；任务要求组中的文本按用户顺序优先读取",
             "与正文没有明确证据关系的图片放入附录或制作说明，不强行塞入正文",
         ],
     }
     out = t.mat_dir / "材料分析.json"
     out.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), "utf-8")
-    lines = ["# 材料分析（第七次更新）", "", "## 推荐读取顺序", "1. 先读文件名、文档大标题和页数，建立实验主题。", "2. 再逐张查看原图，确认图片语义和正文/附录位置。", "3. 最后读取 Markdown/文本，接入数据、公式和建议。", "4. 基于上述结果先写报告结构规划，再生成正文。", "", "## 文档总览"]
+    lines = ["# 材料分析（课程感知排序）", "", "## 用户指定读取顺序", "1. 按材料组和组内顺序读取文件名、文档标题和页数。", "2. 逐张查看图片，使用图片用途提示确认正文或附录位置。", "3. 只有数据记录组中的 Markdown/文本在最后接入数据、公式和建议。", "4. 基于上述结果写报告结构规划，再生成正文。", "", "## 文档总览"]
     for r in rows:
         hints = "；".join(r["filename_title_hints"]) or "未提取到标题提示"
-        lines.append(f"- {r['file']} | {r['kind']} | 标题提示：{hints} | 阶段：{r['phase']}")
+        lines.append(f"- {r['order']}. {r['file']} | {r['group']} | {r['kind']} | 标题提示：{hints} | 阶段：{r['phase']}")
     lines += ["", "## 图片路由提示"]
     if images:
         for i, item in enumerate(images, 1):
-            lines.append(f"- 图{i} `{item['file']}` | {item['role_hint']} | {item['placement_hint']} | 必须看原图")
+            hint = f" | 用户用途：{item['user_hint']}" if item.get('user_hint') else ""
+            lines.append(f"- 图{i} `{item['file']}` | {item['role_hint']} | {item['placement_hint']}{hint} | 必须看原图")
     else:
         lines.append("- 未发现可直接登记的图片，模型仍需核对文档内嵌图与扫描页。")
-    lines += ["", "## Markdown/文本数据源（最后读取）"]
+    lines += ["", "## 数据记录组中的 Markdown/文本（最后读取）"]
     lines.extend([f"- `{p}`" for p in data_sources] or ["- 无"])
     (t.mat_dir / "材料分析.md").write_text("\n".join(lines) + "\n", "utf-8")
     return analysis
@@ -5830,6 +5939,40 @@ class Handler(BaseHTTPRequestHandler):
             t.save()
             write_manifest(t)
             return self._json({"ok": True, "task": t.public()})
+
+        m = re.match(r"^/api/task/([^/]+)/materials/order$", p)
+        if m:
+            t = get_task(m.group(1))
+            if not t:
+                return self._err("任务不存在", 404)
+            if t.run.state == "running":
+                return self._err("任务正在运行中，暂时不能调整材料顺序")
+            body = self._json_body()
+            try:
+                apply_material_order(t, body.get("items") or [])
+                t.save()
+                write_manifest(t)
+                return self._json({"ok": True, "task": t.public()})
+            except Exception as e:
+                log("材料顺序保存失败\n" + traceback.format_exc())
+                return self._err(f"材料顺序保存失败：{e}", 400)
+
+        m = re.match(r"^/api/task/([^/]+)/materials/preset$", p)
+        if m:
+            t = get_task(m.group(1))
+            if not t:
+                return self._err("任务不存在", 404)
+            if t.run.state == "running":
+                return self._err("任务正在运行中，暂时不能调整材料顺序")
+            body = self._json_body()
+            try:
+                apply_material_preset(t, body.get("preset") or "report")
+                t.save()
+                write_manifest(t)
+                return self._json({"ok": True, "task": t.public()})
+            except Exception as e:
+                log("材料预设保存失败\n" + traceback.format_exc())
+                return self._err(f"材料预设保存失败：{e}", 400)
 
         m = re.match(r"^/api/task/([^/]+)/run$", p)
         if m:

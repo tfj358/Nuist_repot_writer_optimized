@@ -590,6 +590,54 @@ async function makeCover(silent = false) {
 }
 
 /* ---------------- 材料 ---------------- */
+const materialRoleLabels = {
+  task: '任务要求', template: '模板', image: '图片证据', data: '数据记录', extra: '补充说明',
+};
+const materialRoleOrder = ['task', 'template', 'image', 'data', 'extra'];
+
+function isImageMaterial(m) {
+  const kind = String((m && m.kind) || '');
+  const path = String((m && m.path) || '').toLowerCase();
+  return kind === '图片' || /\.(png|jpe?g|bmp|gif|webp|tiff?)$/.test(path);
+}
+
+function materialRole(m) {
+  if (m && materialRoleLabels[m.role]) return m.role;
+  if (isImageMaterial(m)) return 'image';
+  if (['文本', 'Markdown'].includes(String((m && m.kind) || '')) || /\.(md|markdown|txt|csv)$/.test(String((m && m.path) || '').toLowerCase())) return 'data';
+  if (['PDF', 'Word', 'PPT'].includes(String((m && m.kind) || ''))) return 'task';
+  return 'extra';
+}
+
+async function saveMaterialOrder(items) {
+  if (!state.taskId) return;
+  try {
+    const data = await api(`/api/task/${state.taskId}/materials/order`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: items.map((m, index) => ({
+        path: m.path, role: materialRole(m), order: index, image_hint: m.image_hint || '',
+      })) }),
+    });
+    applyTask(data.task);
+  } catch (e) { toast(e.message); }
+}
+
+function materialOrderItems() {
+  return Array.from(state.materials || []);
+}
+
+async function applyMaterialPreset(preset) {
+  if (!state.taskId) return;
+  try {
+    const data = await api(`/api/task/${state.taskId}/materials/preset`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset }),
+    });
+    applyTask(data.task);
+    toast('材料读取顺序已更新');
+  } catch (e) { toast(e.message); }
+}
+
 function icoOf(kind) {
   return {
     图片: '🖼', PDF: '📄', Word: '📝', PPT: '📽', 文本: '📃',
@@ -612,24 +660,88 @@ function renderTemplate() {
 function renderMats() {
   const ul = $('matList');
   ul.innerHTML = '';
-  state.materials.forEach((m) => {
-    const li = document.createElement('li');
-    li.className = 'mat';
-    const imgCount = (m.images || []).length;
-    li.innerHTML = `
-      <div class="ico">${icoOf(m.kind)}</div>
-      <div class="meta">
-        <div class="nm"></div>
-        <div class="sub"></div>
-      </div>
-      <button class="del" title="移除">×</button>`;
-    li.querySelector('.nm').textContent = m.name;
-    li.querySelector('.sub').textContent =
-      [m.kind, m.size, m.note, imgCount ? `内嵌图 ${imgCount}` : '']
-        .filter(Boolean).join(' · ');
-    li.querySelector('.del').onclick = () => removeMat(m.path);
-    ul.appendChild(li);
-  });
+  const groups = new Map(materialRoleOrder.map((role) => [role, []]));
+  materialOrderItems().forEach((m) => groups.get(materialRole(m)).push(m));
+  for (const role of materialRoleOrder) {
+    const items = groups.get(role);
+    if (!items.length) continue;
+    const header = document.createElement('li');
+    header.className = 'mat-group-title';
+    header.textContent = materialRoleLabels[role];
+    header.dataset.role = role;
+    header.addEventListener('dragover', (event) => event.preventDefault());
+    header.addEventListener('drop', (event) => {
+      event.preventDefault();
+      const source = state.materials.find((item) => item.path === event.dataTransfer.getData('text/plain'));
+      if (!source) return;
+      source.role = role;
+      state.materials = materialOrderItems();
+      renderMats(); saveMaterialOrder(state.materials);
+    });
+    ul.appendChild(header);
+    items.forEach((m) => {
+      const li = document.createElement('li');
+      li.className = 'mat';
+      li.draggable = true;
+      const imgCount = (m.images || []).length;
+      const canHint = isImageMaterial(m);
+      li.innerHTML = `
+        <div class="ico">${icoOf(m.kind)}</div>
+        <div class="meta">
+          <div class="nm"></div>
+          <div class="sub"></div>
+          <div class="mat-controls">
+            <select class="mat-role" aria-label="材料组"></select>
+            ${canHint ? '<input class="mat-image-hint" maxlength="200" placeholder="图片用途，例如工程图样、结果波形">' : ''}
+            <button class="btn ghost tiny mat-up" title="上移">↑</button>
+            <button class="btn ghost tiny mat-down" title="下移">↓</button>
+          </div>
+        </div>
+        <button class="del" title="移除">×</button>`;
+      li.querySelector('.nm').textContent = m.name;
+      li.querySelector('.sub').textContent =
+        [m.kind, m.size, m.note, imgCount ? `内嵌图 ${imgCount}` : '']
+          .filter(Boolean).join(' · ');
+      const select = li.querySelector('.mat-role');
+      for (const key of materialRoleOrder) {
+        const option = document.createElement('option');
+        option.value = key; option.textContent = materialRoleLabels[key];
+        option.selected = key === materialRole(m);
+        select.appendChild(option);
+      }
+      if (canHint) {
+        const input = li.querySelector('.mat-image-hint');
+        input.value = m.image_hint || '';
+        input.onchange = () => { m.image_hint = input.value.trim(); saveMaterialOrder(materialOrderItems()); };
+      }
+      select.onchange = () => { m.role = select.value; renderMats(); saveMaterialOrder(materialOrderItems()); };
+      li.querySelector('.mat-up').onclick = () => moveMaterial(m, -1);
+      li.querySelector('.mat-down').onclick = () => moveMaterial(m, 1);
+      li.querySelector('.del').onclick = () => removeMat(m.path);
+      li.addEventListener('dragstart', (event) => { event.dataTransfer.setData('text/plain', m.path); li.classList.add('dragging'); });
+      li.addEventListener('dragend', () => li.classList.remove('dragging'));
+      li.addEventListener('dragover', (event) => event.preventDefault());
+      li.addEventListener('drop', (event) => {
+        event.preventDefault();
+        const source = state.materials.find((item) => item.path === event.dataTransfer.getData('text/plain'));
+        if (!source || source === m) return;
+        const all = materialOrderItems();
+        const from = all.indexOf(source); const to = all.indexOf(m);
+        all.splice(from, 1); all.splice(to, 0, source);
+        state.materials = all; renderMats(); saveMaterialOrder(all);
+      });
+      ul.appendChild(li);
+    });
+  }
+}
+
+function moveMaterial(material, delta) {
+  const all = materialOrderItems();
+  const index = all.indexOf(material);
+  const next = index + delta;
+  if (index < 0 || next < 0 || next >= all.length) return;
+  all.splice(index, 1); all.splice(next, 0, material);
+  state.materials = all; renderMats(); saveMaterialOrder(all);
 }
 
 async function removeMat(path) {
@@ -3036,6 +3148,9 @@ $('fileInput').onchange = (e) => {
 };
 
 $('btnFolder').onclick = readFolder;
+$('[data-material-preset="report"]').onclick = () => applyMaterialPreset('report');
+$('[data-material-preset="engineering"]').onclick = () => applyMaterialPreset('engineering');
+$('[data-material-preset="data"]').onclick = () => applyMaterialPreset('data');
 $('folderPath').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
