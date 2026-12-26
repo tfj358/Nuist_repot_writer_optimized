@@ -51,7 +51,7 @@ LOG_PATH = ROOT / "app.log"
 _local_appdata = os.environ.get("LOCALAPPDATA")
 COVER_HISTORY_PATH = ((Path(_local_appdata) / "ReportWriter") if _local_appdata else ROOT) / "cover_history.json"
 COVER_HISTORY_LIMIT = 30
-COVER_HISTORY_FIELDS = ("course", "title", "name", "cls", "sid", "teacher", "date",
+COVER_HISTORY_FIELDS = ("number", "college", "major", "course", "title", "name", "cls", "sid", "teacher", "date",
                         "school", "school_font", "school_color")
 _COVER_HISTORY_LOCK = threading.Lock()
 
@@ -491,7 +491,7 @@ def runner_environment(driver: str, perm: str, api_key: str = "") -> dict:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (vendor, env.get("PYTHONPATH"))))
         plot_dir = bundled_plot_dir(vendor)
         if plot_dir:
-            env["PYTHONPATH"] += os.pathsep + plot_dir
+            env["PYTHONPATH"] += os.pathsep + plot_dir + os.pathsep + str(ROOT)
             env.setdefault("MPLBACKEND", "Agg")
     if driver == "dsh":
         env["DSH_PERMISSION_MODE"] = perm
@@ -579,6 +579,11 @@ def consume_codex_event(run, line: str):
             run.add("stdout", message)
         elif item_kind == "command_execution":
             if kind == "item.started":
+                run.usage['tools']=run.usage.get('tools',0)+1
+                seen=run.__dict__.setdefault('_commands',set())
+                cmd=item.get('command','')
+                if cmd in seen:run.usage['repeatCommands']=run.usage.get('repeatCommands',0)+1
+                seen.add(cmd)
                 run.add("stdout", "Codex 正在执行任务命令")
             else:
                 run.add("stdout", "命令结束，退出码：" + str(item.get("exit_code")))
@@ -1564,6 +1569,9 @@ def _pad_to_em(s: str, target: float) -> str:
 TPL_FIELDS = [
     ("course", "实验课名称", ["课程名称", "实验课程", "课程", "科目"]),
     ("title", "实验名称", ["实验名称", "实验项目", "实验题目", "项目名称", "题目"]),
+    ("number", "实验编号", ["实验编号"]),
+    ("college", "学院", ["学院"]),
+    ("major", "专业", ["专业名称", "专业"]),
     ("name", "姓名", ["姓名"]),
     ("cls", "班级", ["班级", "班别", "专业班级"]),
     ("sid", "学号", ["学号"]),
@@ -1597,6 +1605,10 @@ def _label_score(text: str, labels) -> int:
 
 def _looks_like_label(text: str) -> bool:
     return any(_label_score(text, keys) > 0 for _, _, keys in TPL_FIELDS)
+
+
+import layout12
+import acceptance
 
 
 def analyze_template(path: Path) -> dict:
@@ -1649,7 +1661,7 @@ def analyze_template(path: Path) -> dict:
             used.add(("para", best_loc["index"]) if best_loc["kind"] == "para"
                      else ("cell", best_loc["table"], best_loc["row"], best_loc["cell"]))
     return {
-        "paragraphs": paras, "cells": cells, "suggestions": suggestions,
+        "boundary": layout12.boundary(doc), "paragraphs": paras, "cells": cells, "suggestions": suggestions,
         "n_paragraphs": len(doc.paragraphs), "n_tables": len(doc.tables),
     }
 
@@ -1658,6 +1670,7 @@ def _fill_paragraph(p, value: str) -> bool:
     from copy import deepcopy
     from docx.oxml.ns import qn
     value = (value or "").strip()
+    if layout12.fill(p,value):return True
     runs = list(p.runs)
     tgt = next((r for r in runs if "_" in r.text or "＿" in r.text), None)
     if tgt is not None:
@@ -1715,10 +1728,33 @@ def fill_template_cover(tpl_path: Path, info: dict, mapping: dict, out_path: Pat
     import docx
     from docx.enum.section import WD_SECTION
     doc = docx.Document(str(tpl_path))
-    for field, loc in (mapping or {}).items():
+    kind, limit = layout12.boundary(doc)
+    if kind == '正文模板':
+        build_cover_docx(info,out_path)
+        return out_path
+    split = layout12.trim(doc)
+    mapping = dict(mapping or {})
+    for i,p in enumerate(doc.paragraphs[:limit]):
+        flat=re.sub(r'\s+','',p.text)
+        if re.match(r'实验[xX×]+[:：]',flat):
+            number=info.get('number','') or ''
+            p.runs[0].text='实验'+(number or '  ')+'：  '+info.get('title','')
+            for r in p.runs[1:]:r.text=''
+            mapping={k:v for k,v in mapping.items() if not isinstance(v,dict) or v.get('index')!=i}
+            mapping.pop('title',None)
+            continue
+        for key,pattern in [('date',r'.*年[xX×]+月[xX×]+日'),('college','学院[:：]'),('major','专业[:：]'),('number','实验编号[:：]')]:
+            if re.match(pattern,flat):mapping.setdefault(key,dict(kind='para',index=i))
+    for field, loc in mapping.items():
         value = (info.get(field) or "").strip()
         if field == "date" and value:
             value = norm_date(value)
+            if value and isinstance(loc,dict) and loc.get('kind')=='para' and loc.get('index',-1) in range(len(doc.paragraphs)):
+                if '年' in doc.paragraphs[loc['index']].text:
+                    value='{}年 {}月 {}日'.format(*value.split('-'))
+        if not value and isinstance(loc,dict) and loc.get('kind')=='para' and 0<=loc['index']<len(doc.paragraphs):
+            p=doc.paragraphs[loc['index']]
+            if re.search('[xX×]{2,}',p.text):layout12.fill(p,'        ')
         if not value or not isinstance(loc, dict):
             continue
         try:
@@ -1731,6 +1767,9 @@ def fill_template_cover(tpl_path: Path, info: dict, mapping: dict, out_path: Pat
                 _fill_cell(doc.tables[ti].rows[ri].cells[ci], value)
         except (IndexError, KeyError, ValueError, TypeError):
             log(f"模板字段 {field} 填充失败：{loc}")
+    if split:
+        doc.save(str(out_path))
+        return out_path
     _strip_trailing_page_break(doc)
     last = doc.sections[-1]
     new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
@@ -2683,7 +2722,7 @@ class Task:
             files = []
             if self.out_dir.exists():
                 for f in sorted(self.out_dir.iterdir()):
-                    if f.is_file() and not f.name.startswith((".", "~$")) and f.suffix.lower() in {".docx", ".pdf", ".md", ".png", ".jpg"}:
+                    if f.name != "验收说明.md" and f.is_file() and not f.name.startswith((".", "~$")) and f.suffix.lower() in {".docx", ".pdf", ".md", ".png", ".jpg"}:
                         files.append({"name": f.name,
                                       "path": f.relative_to(self.path).as_posix(),
                                       "size": human_size(f.stat().st_size),
@@ -2704,6 +2743,7 @@ class Task:
             "cover": (str(self.cover_path) if self.cover_path.exists()
                       and not self.is_note else None),
             "cover_template": self.cover_template or None,
+            "quality_summary": acceptance.summary(self),
             "materials": materials,
             "material_version": self.material_version(),
             "material_groups": self.material_groups,
@@ -4033,7 +4073,7 @@ MD_INLINE_RE = re.compile(r"(\*\*.+?\*\*|`[^`\n]+`|\$[^$\n]+\$|\\\(.+?\\\)|\*[^*
 
 def _add_plain_run(par, text: str, bold=False, italic=False, size=None):
     from docx.shared import Pt
-    r = par.add_run(text)
+    r = par.add_run(layout12.protect(text))
     if size:
         r.font.size = Pt(size)
     if bold:
@@ -4055,8 +4095,7 @@ def _add_md_inline(par, text: str, bold=False, italic=False, size=None):
             r = par.add_run(tok[1:-1])
             _set_run_font(r, "Consolas", 9.5, bold=bold)
         elif tok.startswith(("$", r"\(")):
-            r = par.add_run(_latex_to_text(tok[1:-1] if tok.startswith("$") else tok[2:-2]))
-            _set_run_font(r, "Cambria Math", size or 11, bold=bold)
+            layout12.equation(par,dict(text=tok[1:-1] if tok.startswith('$') else tok[2:-2]),[])
         elif tok.startswith("*"):
             _add_md_inline(par, tok[1:-1], bold=bold, italic=True, size=size)
         pos = m.end()
@@ -4092,6 +4131,10 @@ def _add_md_table(doc, lines: list):
     cols = max(len(r) for r in rows)
     table = doc.add_table(rows=len(rows), cols=cols)
     table.style = "Table Grid"
+    section=doc.sections[-1]
+    layout12.columns(table,rows,(section.page_width-section.left_margin-section.right_margin)/360000)
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
+    for r in table.rows:r._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
     for r_idx, row in enumerate(rows):
         for c_idx in range(cols):
             cell = table.cell(r_idx, c_idx)
@@ -4319,6 +4362,7 @@ def build_note_docx(t: Task, sources: list, destination=None) -> Path:
 
     doc = Document()
     sec = doc.sections[0]
+    layout12.footer(sec)
     sec.page_width, sec.page_height = Cm(21), Cm(29.7)
     sec.top_margin = sec.bottom_margin = Cm(2.54)
     sec.left_margin = sec.right_margin = Cm(3.17)
@@ -4916,6 +4960,7 @@ def normalize_reviews(opts, notes=False, previous=None):
         settings['image_review'] = bool(opts.get('image_review', previous.get('image_review'))) and not notes
     if 'token_budget' in opts or 'token_budget' in previous:
         settings['token_budget'] = resources.budget(opts.get('token_budget', previous.get('token_budget')))
+    settings.update(acceptance.options(opts,previous))
     opts.update(settings)
     return settings
 
@@ -5001,6 +5046,7 @@ def finish_report(t, target, opts, env):
         report.update(model=opts['review_model'], effort=opts.get('review_effort', ''))
 
     final = target
+    report['strategy']=opts.get('strategy','均衡')
     report['pdf_requested'] = bool(opts.get('export_pdf', True))
     run.phase = '内容复核'
     run.usage.setdefault('budget', opts.get('token_budget', 0))
@@ -5019,10 +5065,12 @@ def finish_report(t, target, opts, env):
         if run.cancel_requested:
             raise InterruptedError
 
+    started_review=time.monotonic()
     def ask(workspace, prompt, pages=()):
         limit = run.usage.get('budget', 0)
         if limit and run.usage['totalTokens'] >= limit:
             raise ValueError('已达 Token 预算，后续复核未执行。可提高预算后重新复核')
+        run.usage['requests']=run.usage.get('requests',0)+1
         driver = report['driver']
         model, effort = report['model'], report['effort']
         if driver != 'dsh':
@@ -5060,13 +5108,23 @@ def finish_report(t, target, opts, env):
             if opts.get('content_review') and opts.get('_manual'):
                 stage('正在读取历史笔记的扫描材料')
                 scan_manifest(t)
+        archive=acceptance.start(t,target,report)
         if 'content' not in report:
             stage('正在核对笔记章节和数据' if t.is_note else '正在检查模板和测量表')
             content = report['content'] = dict(status='unverified', message='内容核验未完成',
                                                model=report['model'], effort=report['effort'])
             try:
                 content_review.review(t, target, opts, ask, stage, lambda text: redact_text(text, run.redact), content)
-                if content['status'] == 'local':
+                if opts.get('content_rounds')==2 and content.get('partial') and content.get('changed'):
+                    retry={}
+                    content_review.review(t,target,opts,ask,stage,lambda text:redact_text(text,run.redact),retry)
+                    content['second']=retry
+                    if retry.get('changed'):
+                        content['diff'].extend(retry['diff']);content['changed'].extend(retry['changed'])
+                        content['partial']=retry.get('partial',False)
+                if content.get('partial'):
+                    content['message']='已修订部分正文，仍有待确认项'
+                elif content['status'] == 'local':
                     if any(c['status'] != 'pass' for c in content['checks']):
                         content['message'] += '，有待确认项'
                 else:
@@ -5106,6 +5164,10 @@ def finish_report(t, target, opts, env):
         if not result.get('ok'):
             raise RuntimeError('PDF 导出失败，已保留 DOCX。' + str(result.get('error', '')))
         report.update(pdf=True, message='已导出 PDF，未启用逐页复核')
+        if not report.get('content',{}).get('changed'):
+            shutil.copy2(target.with_suffix('.pdf'),archive/'初稿.pdf')
+        else:
+            export_pdf(archive/'初稿.docx')
         if not t.is_note:
             report['cover_pages'] = result.get('cover_pages', 0)
         if opts.get('review_pdf', True):
@@ -5117,6 +5179,11 @@ def finish_report(t, target, opts, env):
             stage('正在渲染全部 PDF 页面')
             pdf_review.review(target, t.work_dir, ask, stage, export_pdf, report,
                               lambda: run.cancel_requested, notes=t.is_note)
+            if opts.get('layout_rounds')==2 and report.get('changes') and report['status']=='manual' and report.get('recheck')!=report.get('initial'):
+                retry=dict(cover_pages=report.get('cover_pages',0),strategy=report['strategy'])
+                pdf_review.review(target,t.work_dir,ask,stage,export_pdf,retry,lambda:run.cancel_requested,notes=t.is_note)
+                report['first_layout']=dict(report)
+                report.update(retry)
             if t.is_note and report['status'] == 'revised':
                 report['docx_hash'] = pdf_review.file_version(target).hex()
     except InterruptedError:
@@ -5141,6 +5208,10 @@ def finish_report(t, target, opts, env):
                 report['pdf'] = False
                 if previous.get('file') and final.exists():
                     report['previous_available'] = True
+        run.usage['reviewSeconds']=round(time.monotonic()-started_review,1)
+        report['task_id']=t.id
+        try:acceptance.finish(t,report)
+        except OSError:run.add('error','保存修订记录失败')
         save_review(t, final)
 
 
@@ -5345,7 +5416,7 @@ def _start_run(t, opts, resume):
         if scans:
             prompt += '\n请逐页查看以下扫描材料，仅使用所选范围。\n' + scans
     if t.is_note:
-        prompt += '\n请在制作说明中列出所选章节与来源页、真题统计依据或估算方法，逐项核对公式条件、单位、例题答案及附录。无试卷时星级仅表示估算的复习优先级，图例使用“重点掌握、优先、常规、了解、选读”，不得写成必考或历史考频。不要在正文保留待填提示。'
+        prompt += '\n按考试范围关联课件页、真题和习题，核心知识优先，给出公式条件、关键推导、典型题、易错点、同类对比、每章小结，合并重复。请在制作说明中列出所选章节与来源页、真题统计依据或估算方法，逐项核对公式条件、单位、例题答案及附录。无试卷时星级仅表示估算的复习优先级，图例使用“重点掌握、优先、常规、了解、选读”，不得写成必考或历史考频。不要在正文保留待填提示。'
     if t.is_note and not resume:
         prompt += workflow.note_delivery_prompt(t, driver)
         prompt += f'\n本轮分章输出必须写入指定暂存目录 {t.note_dir}，交付后由宿主迁入输出目录。'
@@ -5359,9 +5430,13 @@ def _start_run(t, opts, resume):
             prompt += '确需人工补充材料才能继续时允许只返回一行 PAUSE: 原因。'
         if perm == 'danger-full-access':
             prompt += '允许按用户要求运行 MATLAB 等实验计算程序，结果如实记录，宿主负责报告排版。'
+    prompt += acceptance.instruction(opts)
+    if opts.get('strategy')=='节省 Token':
+        prompt+=' 控制正文冗余，避免复述制作过程，结构和证据说明只列索引。'
+
     prompt_path.write_text(prompt, "utf-8")
     t.work_dir.mkdir(parents=True, exist_ok=True)
-    if not t.is_note and not t.cover_path.exists():
+    if not t.is_note and (not t.cover_path.exists() or t.cover_template):
         build_cover(t)
 
     if t.is_note:
@@ -5399,6 +5474,13 @@ def _start_run(t, opts, resume):
     if api_key:
         t.run.redact.append(api_key)
     env = runner_environment(driver, perm, api_key)
+    if not t.is_note and t.cover_template and not resume and opts.get("export_pdf",True):
+        try:
+            t.preflight=acceptance.preflight(t,export_pdf)
+            t.run.add('app','生成前检查 '+str(t.preflight))
+        except Exception as exc:
+            t.preflight={'提示':'封面预检未完成'}
+            t.run.add('app',str(t.preflight))
     if driver == 'codex':
         cmd = codex_launch_command(executable, t.path, perm)
     elif driver == 'workbuddy':
@@ -5783,7 +5865,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.__dict__.pop('_payload', None)
             path = unquote(urlparse(self.path).path)
-            match = re.fullmatch(r'/api/task/([^/]+)/(upload|materials/.+|template(?:/remove)?|run|resume|delete|pdf|note/export|replay/start)', path)
+            match = re.fullmatch(r'/api/task/([^/]+)/(restore|upload|materials/.+|template(?:/remove)?|run|resume|delete|pdf|note/export|replay/start)', path)
             tid = match[1] if match else None
             if path in ('/api/cover', '/api/note/task'):
                 tid = self._json_body().get('taskId')
@@ -6489,6 +6571,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("任务不存在", 404)
             return self._json(delete_task(t))
 
+        m = re.match(r"^/api/task/([^/]+)/restore$", p)
+        if m:
+            t=get_task(m.group(1))
+            if not t or self._json_body().get('archive')!=t.review.get('archive'):
+                return self._err('验收版本已变化，请重新打开任务')
+            try:acceptance.restore(t)
+            except (ValueError,OSError) as exc:return self._err(str(exc))
+            return self._json(dict(ok=True,review=t.review))
+
         m = re.match(r"^/api/task/([^/]+)/open$", p)
         if m:
             t = get_task(m.group(1))
@@ -6503,6 +6594,8 @@ class Handler(BaseHTTPRequestHandler):
                 "cover": t.cover_path,
                 "notes": t.note_dir,
             }.get(target)
+            if target=='draft' and re.fullmatch('[a-f0-9]{32}',t.review.get('archive','')):
+                path=t.work_dir/'修订记录'/t.review['archive']/'初稿.docx'
             if target == "notes_readme":
                 path = t.note_dir / "README.md"
                 if not path.is_file():
@@ -6621,7 +6714,7 @@ def clean_note_info(info: dict) -> dict:
 
 def clean_info(info: dict) -> dict:
     out = {}
-    for k in ("course", "title", "name", "cls", "sid", "teacher", "date"):
+    for k in ("course", "title", "name", "cls", "sid", "teacher", "date", "number", "college", "major"):
         out[k] = str(info.get(k) or "").strip()
     out["date"] = norm_date(out["date"]) or datetime.now().strftime("%Y-%m-%d")
     # 封面校名样式：文字、字体、颜色（留空表示用 config.json 的默认值）

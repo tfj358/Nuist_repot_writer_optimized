@@ -63,7 +63,7 @@ class DriverTests(unittest.TestCase):
         output = self.task.out_dir / 'sample.docx'
         data = dict(blocks=[dict(type='paragraph', text='R = 1 kΩ')], notes='sample')
         workflow.wb_document(self.task, json.dumps(data), output)
-        self.assertEqual(Document(output).paragraphs[-1].text, 'R = 1 kΩ')
+        self.assertEqual(Document(output).paragraphs[-1].text, 'R = 1\xa0kΩ')
 
     def test_history(self):
         self.task.opts = dict(driver='codex', model='a', effort='high')

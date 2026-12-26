@@ -57,6 +57,8 @@ const path = require('node:path');
     await page.waitForSelector('#result');
     assert(failures>=2);
     assert.equal(runs.length,1);
+    assert.equal(runs[0].strategy,'均衡');
+    assert.equal(runs[0].detail,'标准');
     assert.equal(runs[0].image_review,false);
     assert.equal(runs[0].paste_text,'');
     await page.click('#btnNewNotes');

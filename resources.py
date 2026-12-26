@@ -41,6 +41,8 @@ def normalize(raw, driver):
         if driver != 'codex' and 'cached_input_tokens' not in raw:
             total += values.get('cacheReadTokens', 0) + values.get('cacheWriteTokens', 0)
         values['totalTokens'] = total
+    if 'inputTokens' in values and 'cacheReadTokens' in values:
+        values['uncached']=max(0,values['inputTokens']-(values['cacheReadTokens'] if driver=='codex' or 'cached_input_tokens' in raw else 0))
     return values
 
 

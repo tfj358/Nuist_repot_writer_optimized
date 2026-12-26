@@ -40,7 +40,7 @@ def caption_styles(archive):
     result = {"Caption"}
     for style in root.findall("w:style", NS):
         name = style.find("w:name", NS)
-        if name is not None and name.get(f"{{{NS['w']}}}val", "").lower() in {"caption", "题注", "图题"}:
+        if name is not None and name.get(f"{{{NS['w']}}}val", "").lower() in {"caption", "rw caption", "题注", "图题"}:
             result.add(style.get(f"{{{NS['w']}}}styleId"))
     return result
 

@@ -6,6 +6,7 @@ import tempfile
 
 
 HOST_REPORT = """
+正文按用户要求、教师模板、指导书、实验事实、课程默认顺序规划。有独立设计任务且允许时设第七项，含指标、原理、选型、参数、电路、验证和局限。紧凑组织，不重复推导和表格数据。仅核对清单内本任务原始材料，不扫描其他目录，不写程序，不自行排版。禁止重复打开已内嵌原文或完整转储图片。关键数据附顶层 evidence 数组，每项含 kind（实测/屏显/修正/理论/仿真/估读/设计/示例/拟测/缺失）、source、page、unit、value、ref，修正另附 raw、factor、basis。缺失不编造。chart 支持直接 points:[[x,y],...] 或 series:[{name,points}]、xlabel、ylabel、mode(line/scatter/step/hysteresis/path/spectrum/logic/flow)、log_x、log_y、arrows、annotations:[{x,y,text}]、constraints:{jumps:[[x,方向1或-1]],closed:true}。路径按物理扫压顺序提供，包括回扫和垂直跳变，不排序；辅助坐标直接放入图中，不另列可见表；必要内部 table 用 hidden:true，不编号。公式可用 x_{i}^{2}，分式根式可用 JSON 转义的 LaTeX frac、sqrt，矩阵用 matrix 二维数组。正文只保留必要独立公式。
 按材料读取顺序逐项核对，遇到图片时查看原图并参考用户填写的用途。实验报告模板和标记 format_only 的文件只供排版与结构参考。先列出章节计划和对应证据，随后给出完整正文。教师模板优先，遵循其章节顺序、标题层级、表格字段、评分项和图表编号。忽略模板封面、个人栏、提示语和示例数据。缺失必做数据列入 notes，禁止编造。课程规则仅用于内容与证据要求。宿主统一处理封面、Word、绘图、分页与 PDF，不写排版脚本、不读封面、不输出个人信息。只返回一个 JSON 对象，不写文件、不要代码围栏、不要 DONE。字段示例（按需增删块）：
 {"plan":[{"章节":"一、实验目的","证据":["材料/记录.txt"],"图表":[],"缺项":[]}],"blocks":[{"type":"heading","level":1,"text":"一、实验目的"},{"type":"paragraph","text":"完整正文"},{"type":"equation","text":"R = U/I"},{"type":"table","id":"t1","caption":"表1 测量值","rows":[["U/V","I/mA"],[1,2],[2,4]]},{"type":"chart","source":"t1","x":0,"y":1,"log_x":false,"caption":"图1 伏安特性"},{"type":"image","path":"材料/原图.png","caption":"图2 图题"}],"notes":"制作说明及任务核对","figures":"Markdown 图片证据笔记"}
 公式使用可直接阅读的 Unicode 线性数学式。标题 level 可取 1 或 2。需要曲线时引用前面表格 id 和从 0 开始的列号，首行写变量和单位，数值列仅填数值，对数横轴要求正数。图片使用清单原始路径，正文引用图号。未成功读取关键材料时在 notes 中明确说明。以上示例不能作为实验事实。
@@ -183,20 +184,31 @@ def parse_report(raw):
     raise ValueError("模型未返回可排版的正文，请查看运行日志中的模型及权限提示")
 
 
-def draw_chart(rows, spec):
+def draw_chart(rows, spec, record=None):
+    import science
+    try:
+        return science.draw(rows,spec,record)
+    except ImportError as exc:
+        if not rows or any(k in spec for k in ('series','points','panels','constraints','mode','log_y')):
+            raise ValueError('请运行 tools/install_plot.py 修复专业绘图环境') from exc
+        if record is not None:record.append(dict(caption=spec.get('caption'),engine='兼容折线，待核对'))
+        return simple_chart(rows,spec)
+
+
+def simple_chart(rows, spec):
     """Draw a measured series directly from its table, without executing model code."""
     import math
     from io import BytesIO
     from PIL import Image, ImageDraw, ImageFont
 
     x, y = spec['x'], spec['y']
-    points = sorted((float(row[x]), float(row[y])) for row in rows[1:])
+    points = [(float(row[x]), float(row[y])) for row in rows[1:]]
     if len(points) < 2 or not all(math.isfinite(v) for pair in points for v in pair):
         raise ValueError('曲线需要至少两组有效数值')
     log = spec.get('log_x') is True
     if log:
         points = [(math.log10(a), b) for a, b in points]
-    left, right = points[0][0], points[-1][0]
+    left, right = min(points)[0], max(points)[0]
     if left == right:
         raise ValueError('曲线横坐标不能全部相同')
     low, high = min(b for a, b in points), max(b for a, b in points)
@@ -276,8 +288,12 @@ def body_styles(doc, t, profile):
         style.font.color.rgb = color if color is not None else RGBColor(0, 0, 0)
         style.element.rPr.rFonts.set(qn('w:eastAsia'), east)
         fmt = style.paragraph_format
-        fmt.line_spacing = 1.15 if name == 'Cell' else 1.35
-        fmt.space_after = Pt(3 if name == 'Normal' else 0)
+        fmt.line_spacing = 1.1 if name in ('Cell','Caption') else 1.22
+        if name in ('Normal','Cell','Caption') and (ref is None or ref.paragraph_format.line_spacing is None):
+            from docx.oxml import OxmlElement
+            snap=OxmlElement('w:snapToGrid');snap.set(qn('w:val'),'0')
+            style.element.get_or_add_pPr().append(snap)
+        fmt.space_after = Pt(2 if name == 'Normal' else 0)
         if name.startswith('Heading'):
             fmt.space_before = Pt(8)
             fmt.space_after = Pt(4)
@@ -300,6 +316,7 @@ def render_report(t, raw, target):
     from docx.oxml import OxmlElement
     from PIL import Image
 
+    import layout12
     obj = parse_report(raw)
     doc = Document(t.cover_path)
     key = getattr(t, 'selected_course', None) or t.opts.get('course_key')
@@ -317,7 +334,11 @@ def render_report(t, raw, target):
     section = doc.sections[-1]
     available = ((section.page_width or Cm(21)) - (section.left_margin or Cm(2.5))
                  - (section.right_margin or Cm(2.5))) / Cm(1)
+    if not getattr(t,'cover_template',None) and len(doc.sections)>1:layout12.footer(section)
+    space=layout12.Space(section,available)
     tables = {}
+    charts=[]
+    alerts=[]
     allowed = {
         (t.path / m["path"]).resolve()
         for mat in t.materials
@@ -333,7 +354,12 @@ def render_report(t, raw, target):
             p.paragraph_format.keep_with_next = True
         if center:
             p.alignment = 1
-        run = p.add_run(str(text))
+        if style=='Normal' and re.search(r'\$[^$]+\$',str(text)):
+            for j,part in enumerate(re.split(r'\$([^$]+)\$',str(text))):
+                if j%2:layout12.equation(p,dict(text=part),alerts)
+                else:p.add_run(layout12.protect(part))
+            return p
+        run = p.add_run(layout12.protect(str(text)))
         run.font.size = styles[style].font.size
         return p
 
@@ -341,10 +367,11 @@ def render_report(t, raw, target):
         raise ValueError("模型未返回正文")
     for b in obj["blocks"]:
         typ = b["type"]
+        space.block(b)
         if typ in ('image', 'chart'):
             if typ == 'chart':
-                path = draw_chart(tables[b['source']], b)
-                width = available
+                path = draw_chart(tables.get(b.get("source")), b, charts)
+                width = min(available,14 if b.get("panels") else 12)
             else:
                 path = (t.path / b["path"]).resolve()
                 if path not in allowed or not path.is_relative_to(t.path.resolve()):
@@ -356,14 +383,19 @@ def render_report(t, raw, target):
                         raise ValueError('模板页边距未留出可用图幅')
                     width = min(available, height * im.width / im.height)
                     if not profile['drawing_scale']:
-                        width = min(width, 17 * im.width / im.height, im.width * 2.54 / 120)
+                        width = min(width, 8.4 * im.width / im.height, im.width * 2.54 / 120)
+            if not profile['drawing_scale']:
+                with Image.open(path) as im:width=space.image(width,im.height/im.width)
+                if typ=='chart':path.seek(0)
             p = doc.add_paragraph(style=styles["Normal"])
             p.alignment = 1
             p.paragraph_format.keep_with_next = True
+            p.paragraph_format.line_spacing=1.0
             p.add_run().add_picture(path if typ == "chart" else str(path), width=Cm(width))
+            p._p.xpath('.//wp:docPr')[0].set('descr',typ+' '+b['caption'])
             paragraph(b["caption"], "Caption", True)
         elif typ == "table":
-            if b.get("caption"):
+            if b.get("caption") and not b.get("hidden"):
                 paragraph(
                     b["caption"], "Caption", True
                 ).paragraph_format.keep_with_next = True
@@ -373,6 +405,7 @@ def render_report(t, raw, target):
                 if b['id'] in tables:
                     raise ValueError('表格编号重复')
                 tables[b['id']] = b['rows']
+            if b.get("hidden"):continue
             table = doc.add_table(
                 rows=0, cols=max(map(len, b["rows"])), style="Table Grid" if "Table Grid" in doc.styles else None
             )
@@ -384,6 +417,7 @@ def render_report(t, raw, target):
                     for p in cell.paragraphs:
                         p.style = styles["Cell"]
                         p.alignment = 1
+            layout12.columns(table,b["rows"],available)
             # Keep a table from splitting immediately after its caption when it fits.
             if table.rows:
                 table.rows[0]._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
@@ -396,13 +430,7 @@ def render_report(t, raw, target):
         elif typ == 'equation':
             p = doc.add_paragraph(style=styles["Normal"])
             p.alignment = 1
-            math = OxmlElement('m:oMath')
-            run = OxmlElement('m:r')
-            text = OxmlElement('m:t')
-            text.text = b['text']
-            run.append(text)
-            math.append(run)
-            p._p.append(math)
+            layout12.equation(p,b,alerts)
         elif typ == 'heading':
             paragraph(b['text'], 'Heading 2' if b.get('level') == 2 else 'Heading 1')
         elif typ == 'paragraph':
@@ -413,9 +441,11 @@ def render_report(t, raw, target):
         raise ValueError("图片证据笔记应为 Markdown 文本")
     plan = obj.get('plan') or [b['text'] for b in obj['blocks'] if b['type'] == 'heading']
     files = {
+        t.work_dir / '绘图核验.json':json.dumps(charts,ensure_ascii=False),
+        t.work_dir / '数据来源.json':json.dumps(obj.get('evidence',[]),ensure_ascii=False),
         t.work_dir / '报告结构规划.json': json.dumps(plan, ensure_ascii=False, indent=2),
         t.work_dir / '报告正文.json': json.dumps(obj, ensure_ascii=False, indent=2),
-        t.out_dir / '制作说明.md': obj['notes'],
+        t.out_dir / '制作说明.md': obj['notes'] + ''.join('\n'+x for x in alerts),
         t.path / '图片证据笔记.md': obj.get('figures') or None,
     }
     # Stage the report and supporting notes together, restoring the previous set on a locked file.

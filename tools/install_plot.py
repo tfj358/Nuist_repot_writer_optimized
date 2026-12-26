@@ -26,6 +26,11 @@ mpl.use('Agg')
 from matplotlib import pyplot as plt
 plt.plot([0, 1])
 plt.gcf().canvas.draw()
+sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parents[1]))
+import science
+record=[]
+science.draw(None,dict(points=[[-1,1],[0,1],[0,-1],[1,-1]],constraints=dict(jumps=[[0,-1]])),record)
+assert record[0]['traces'][0]['jumps']==[(0.,-1)]
 print('Offline Matplotlib', mpl.__version__, 'OK')
 ''', str(target)], check=True)
 

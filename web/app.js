@@ -387,7 +387,7 @@ function setState(pill, text) {
 
 /* ---------------- 表单 ---------------- */
 const FIELDS = [
-  ['course', 'fCourse'], ['title', 'fTitle'], ['name', 'fName'],
+  ['number','fNumber'], ['college','fCollege'], ['major','fMajor'], ['course', 'fCourse'], ['title', 'fTitle'], ['name', 'fName'],
   ['cls', 'fCls'], ['sid', 'fSid'], ['teacher', 'fTeacher'], ['date', 'fDate'],
   ['school', 'fSchool'], ['school_font', 'fSchoolFont'], ['school_color', 'fSchoolColor'],
 ];
@@ -826,6 +826,7 @@ function materialDrag(node, role, file = null) {
 function setMaterials(task) {
   if (task.material_version) versions.set(task.id, task.material_version);
   state.materials = task.materials || [];
+  state.qualitySummary=task.quality_summary;qualityPreview("f");
   const groups = task.material_groups || state.materials.map(materialRole);
   materialRoleOrder = [...new Set([...groups.filter(role => allRoles.includes(role)), ...allRoles])];
   orderRevision++;
@@ -975,7 +976,8 @@ function applyTask(task, restore = false) {
   $('fPdf').checked = o.export_pdf !== false;
   $('fReview').checked = $('fPdf').checked && o.review_pdf !== false;
   $('fContent').checked = o.content_review !== false;
-  $('fBudget').value = o.token_budget || '';
+  setQuality('f',o);
+    $('fBudget').value = o.token_budget || '';
   $('fCourseKey').value = o.course_key || 'auto';
   $('fPermission').value = o.permission_mode || 'workspace-write';
   $('fPhotos').checked = !!o.image_review;
@@ -1255,6 +1257,7 @@ async function runTask() {
         content_review: $('fContent').checked,
         image_review: $('fPhotos').checked,
         token_budget: $('fBudget').value,
+        ...qualityOptions('f'),
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
         driver: $('fDriver').value,
@@ -1338,6 +1341,7 @@ async function resumeTask() {
         content_review: $('fContent').checked,
         image_review: $('fPhotos').checked,
         token_budget: $('fBudget').value,
+        ...qualityOptions('f'),
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
         driver: $('fDriver').value,
@@ -1505,11 +1509,12 @@ function showUsage(el, usage) {
     const count = key => row[key] == null ? '未知' : fmtNum(row[key]);
     entry.textContent = [name + ' ' + count('totalTokens'), '输入 ' + count('inputTokens'),
       '输出 ' + count('outputTokens'), '缓存读 ' + count('cacheReadTokens'),
-      '缓存写 ' + count('cacheWriteTokens'), '推理 ' + count('reasoningTokens')].join(' · ');
+      '非缓存输入 ' + count('uncached'), '缓存写 ' + count('cacheWriteTokens'), '推理 ' + count('reasoningTokens')].join(' · ');
     details.append(entry);
   }
   const hint = document.createElement('div');
   hint.textContent = '按驱动上报统计，缓存和推理可能已计入总量。未知项未估算。';
+  hint.textContent+=' 命令调用 '+(usage.tools??'未知')+' · 重复命令 '+(usage.repeatCommands??'未知')+' · 复核请求 '+(usage.requests??'未知')+' · 复核耗时 '+(usage.reviewSeconds??'未知')+' 秒';
   details.append(hint);
   el.append(details);
 }
@@ -1591,11 +1596,56 @@ function showPaused(reason) {
   $('pauseBox').hidden = false;
 }
 
+function qualityOptions(p) {
+  return {strategy:$(p+'Strategy').value, detail:$(p+'Detail').value,
+    content_rounds:Number($(p+'ContentRounds').value), layout_rounds:Number($(p+'LayoutRounds').value)};
+}
+function setQuality(p,o={}) {
+  $(p+'Strategy').value=o.strategy||'均衡'; $(p+'Detail').value=o.detail||'标准';
+  $(p+'ContentRounds').value=o.content_rounds||1; $(p+'LayoutRounds').value=o.layout_rounds||1;
+  qualityPreview(p);
+}
+function qualityPreview(p) {
+  const q=qualityOptions(p);
+  $(p+'Preflight').textContent='生成前检查 · '+(p==='f'&&state.qualitySummary?state.qualitySummary+' · ':'')+''+q.strategy+' · '+q.detail+' · '+(p==='f'?'模板封面在写作前预检，绘图优先使用 Matplotlib':'按所选章节核对来源与公式')+' · 已启用的复核保持不变';
+}
+for(const p of ['f','n']) {
+  $(p+'Strategy').onchange=()=>{
+    if($(p+'Strategy').value==='质量优先') $(p+'ContentRounds').value=$(p+'LayoutRounds').value=2;
+    qualityPreview(p);
+  };
+  $(p+'Detail').onchange=()=>qualityPreview(p);qualityPreview(p);
+}
 function showReview(result, review = {}) {
   result.hidden = !review.message;
-  const warning = [review.status, review.content?.status, review.photos?.status]
+  const warning = review.partial || review.content?.partial || [review.status, review.content?.status, review.photos?.status]
     .some(x => ['manual','unverified','canceled'].includes(x));
   result.textContent = (warning ? '⚠ ' : '') + (review.message || '');
+  const extra=(title,rows)=>{
+    if (!rows?.length) return;
+    const d=document.createElement('details'), h=document.createElement('summary');
+    h.textContent=title+' · '+rows.length; d.append(h);
+    for(const text of rows){const line=document.createElement('div');line.textContent=text;d.append(line);}
+    result.append(d);
+  };
+  extra('生成前检查',Object.entries(review.preflight||{}).map(pair=>pair.join(' · ')));
+  extra('仍需核对的页面',Object.entries(review.pending_pages||{}).map(pair=>pair.join(' · ')));
+  extra('图表渲染',review.charts?.map(x=>x.caption+' · '+x.engine));
+  extra('材料缺失',review.content?.checks?.filter(x=>x.category==='missing').map(x=>x.item+' · '+x.evidence));
+  extra('已修订正文',review.content?.diff?.map(x=>x.key+' '+x.reason.join('、')+' · '+x.before+' → '+x.after));
+  extra('排版操作',review.changes?.map?.(x=>JSON.stringify(x)));
+  if(review.archive && review.task_id && !review.previous_available){
+    for(const action of ['open','restore']){
+      const btn=document.createElement('button');btn.type='button';btn.className='btn';
+      btn.textContent=action==='open'?'查看初稿':'恢复初稿';
+      btn.onclick=async()=>{
+        if(action==='restore'&&!confirm('将备份当前版本并恢复 Word 初稿，PDF 需要重新导出。'))return;
+        try{const a=await api('/api/task/'+review.task_id+'/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:'draft',archive:review.archive})});
+          if(a.review)showReview(result,a.review);
+        }catch(e){toast(e.message);}
+      };result.append(btn);
+    }
+  }
   if (review.photos) {
     const details = document.createElement('details');
     const summary = document.createElement('summary');
@@ -1634,7 +1684,7 @@ function showReview(result, review = {}) {
       details.open = pending > 0 && content.status !== 'revised';
       for (const item of content[key]) {
         const row = document.createElement('div');
-        row.textContent = [labels[item.status] + (item.reused ? '（复用初检）' : ''), item.item, item.evidence].join(' · ');
+        row.textContent = [(item.category==='missing'?'材料缺失':labels[item.status]) + (item.reused ? '（复用初检）' : ''), item.item, item.evidence].join(' · ');
         if (item.status !== 'pass') row.style.color = 'var(--amber)';
         details.appendChild(row);
       }
@@ -1963,6 +2013,7 @@ function applyNoteTask(task, syncFields = true) {
     $('nPermission').value = 'workspace-write';
     $('nCourseFolder').value = $('nPaperFolder').value = '';
     $('nContent').checked = o.content_review !== false;
+    setQuality('n',o);
     $('nBudget').value = o.token_budget || '';
     $('nPdf').checked = o.export_pdf !== false;
     $('nReview').checked = $('nPdf').checked && o.review_pdf !== false;
@@ -2259,6 +2310,7 @@ async function noteRun() {
         review_pdf: $('nReview').checked,
         content_review: $('nContent').checked,
         token_budget: $('nBudget').value,
+        ...qualityOptions('n'),
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -2335,6 +2387,7 @@ async function noteResume() {
         review_pdf: $('nReview').checked,
         content_review: $('nContent').checked,
         token_budget: $('nBudget').value,
+        ...qualityOptions('n'),
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -2627,6 +2680,7 @@ async function exportNote(format, recheck = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         token_budget: $('nBudget').value,
+        ...qualityOptions('n'),
         format, driver, background: true, review_pdf: review, content_review: content,
         ...noteModels.modelSelection(),
         api_key: (content || review) && driver === 'dsh' ? $('nApiKey').value.trim() : '',
@@ -2702,7 +2756,7 @@ function blankNoteTask() {
   $('nPermission').value = 'workspace-write';
   $('nPauseBox').hidden = $('nCourseWarn').hidden = $('nPaperWarn').hidden = true;
   noteState.review = {};
-  $('nBudget').value = '';
+  setQuality('n'); $('nBudget').value = '';
   $('nContent').checked = true;
   $('nPdf').checked = true;
   $('nReview').checked = true;
@@ -3331,7 +3385,7 @@ function blankTask() {
   $('fCourseKey').value = 'auto';
   $('fPermission').value = 'workspace-write';
   $('fPhotos').checked = false;
-  $('fPdf').checked = $('fReview').checked = $('fContent').checked = true;
+  setQuality('f'); $('fPdf').checked = $('fReview').checked = $('fContent').checked = true;
   $('pauseBox').hidden = $('matWarn').hidden = true;
   state.lastFiles = [];
   state.pasteAtRun = '';

@@ -86,7 +86,10 @@
           <input id="fTitle" placeholder="例：第 11 章 11.2.1-11.2.4 实验" autocomplete="off">
         </label>
         <label class="field">
-          <span>姓名</span>
+          <span>实验编号（可选）</span><input id="fNumber" placeholder="例如 10">
+        </label><label class="field"><span>学院（可选）</span><input id="fCollege"></label>
+        <label class="field"><span>专业（可选）</span><input id="fMajor"></label>
+        <label class="field"><span>姓名</span>
           <input id="fName" placeholder="例：王小明" autocomplete="off">
         </label>
         <label class="field">
@@ -335,9 +338,14 @@ kill              # 关闭启动的软件"></textarea>
           <label class="chk"><input type="checkbox" id="fPhotos"> 独立核对实验原图与报告（可选）</label>
           <span class="muted small">开启后将分批发送实验图片、内嵌图、图片用途和正文摘录给复核模型，每批最多 4 张。需支持图片输入，额外消耗 Token。请先移除敏感内容。</span>
           <label class="chk"><input type="checkbox" id="fPdf" checked> 同时导出 PDF</label>
-          <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
+          <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并分项修订（额外消耗模型 Token）</label>
         </div>
-        <label class="field wide">
+        <label class="field"><span>生成策略</span><select id="fStrategy"><option>均衡</option><option>节省 Token</option><option>质量优先</option><option>自定义</option></select></label>
+<label class="field"><span>篇幅</span><select id="fDetail"><option>标准</option><option>精简</option><option>详细</option><option>跟随模板</option></select></label>
+<label class="field"><span>内容修订上限</span><select id="fContentRounds"><option>1</option><option>2</option></select></label>
+<label class="field"><span>排版修订上限</span><select id="fLayoutRounds"><option>1</option><option>2</option></select></label>
+<div class="field wide muted small" id="fPreflight"></div>
+<label class="field wide">
           <span>Token 预算（可选）</span>
           <input id="fBudget" type="number" min="0" max="10000000000" step="1" placeholder="留空或 0 表示不限">
           <span class="muted small">累计用量达 80% 时提醒，达预算后停止发起新复核。正在执行的请求可能超额。</span>
@@ -449,7 +457,7 @@ kill              # 关闭启动的软件"></textarea>
         <li>拖入实验材料 → 自动抽取文本与内嵌图片</li>
         <li>点「开始写报告」→ 自动进入写作会话</li>
       </ol>
-      <p class="muted small">软件只负责组织材料与封面；正文结构、图表、验收由 nuist-stem-lab-report skill 驱动。</p>
+      <p class="muted small">模型按课程 Skill 组织正文，宿主负责封面、科学绘图、Word 排版、复核与分项修订。</p>
     </div>
   </aside>
 </main>
@@ -588,9 +596,14 @@ kill              # 关闭启动的软件"></textarea>
           <label class="chk"><input type="checkbox" id="nContent" checked> 独立核对章节、考频、公式与例题，尝试修订整合 Word 一次</label>
           <span class="muted small">内容复核会发送笔记正文、课件与试卷摘录及每批最多 4 张相关扫描页，按批消耗 Token。分章 Markdown 保留原文。</span>
           <label class="chk"><input type="checkbox" id="nPdf" checked> 导出整合 Word 和 PDF</label>
-          <label class="chk"><input type="checkbox" id="nReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
+          <label class="chk"><input type="checkbox" id="nReview" checked> 逐页复核并分项修订（额外消耗模型 Token）</label>
         </div>
-        <label class="field wide">
+        <label class="field"><span>生成策略</span><select id="nStrategy"><option>均衡</option><option>节省 Token</option><option>质量优先</option><option>自定义</option></select></label>
+<label class="field"><span>篇幅</span><select id="nDetail"><option>标准</option><option>精简</option><option>详细</option><option>跟随模板</option></select></label>
+<label class="field"><span>内容修订上限</span><select id="nContentRounds"><option>1</option><option>2</option></select></label>
+<label class="field"><span>排版修订上限</span><select id="nLayoutRounds"><option>1</option><option>2</option></select></label>
+<div class="field wide muted small" id="nPreflight"></div>
+<label class="field wide">
           <span>Token 预算（可选）</span>
           <input id="nBudget" type="number" min="0" max="10000000000" step="1" placeholder="留空或 0 表示不限">
           <span class="muted small">累计用量达 80% 时提醒，达预算后停止发起新复核。正在执行的请求可能超额。</span>
