@@ -339,7 +339,22 @@ const FIELDS = [
   ['school', 'fSchool'], ['school_font', 'fSchoolFont'], ['school_color', 'fSchoolColor'],
 ];
 
+let autoDate = true;
+function setReportDate(day = '') {
+  autoDate = !day;
+  $('fDate').value = isoDay(day) || todayStr();
+  $('datePicker').value = $('fDate').value;
+}
+
+function refreshToday() {
+  if (autoDate && $('fDate').value !== todayStr()) {
+    setReportDate();
+    schedulePreview();
+  }
+}
+
 function readInfo() {
+  refreshToday();
   const info = {};
   for (const [k, id] of FIELDS) info[k] = $(id).value.trim();
   return info;
@@ -353,11 +368,12 @@ function writeInfo(info = {}) {
     if (!info[k] && (el.tagName === 'SELECT' || el.type === 'color')) continue;
     // select 只认得已存在的 option，旧字体名对不上就别动
     if (el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === info[k])) continue;
-    el.value = k === 'date' ? isoDay(info[k]) : info[k];
+    if (k !== 'date') el.value = info[k];
   }
+  setReportDate(info.date);
 }
 
-// 封面字段全部可选：留空的字段不会出现在封面上（单独整行省略）。
+// 实验日期默认采用本机当天，其他封面字段可留空。
 function isoDay(value) {
   const s = String(value || '').trim();
   const parts = s.match(/^(\d{4})\s*[-./年]\s*(\d{1,2})\s*[-./月]\s*(\d{1,2})\s*日?$/);
@@ -365,7 +381,7 @@ function isoDay(value) {
 }
 
 function validate(info) {
-  info.date = isoDay(info.date);
+  info.date = isoDay(info.date) || todayStr();
   $('datePicker').value = info.date;
   if (info.date && !$('datePicker').value) {
     toast('请填写有效的实验日期，例如 2026-12-01');
@@ -407,11 +423,12 @@ function fillCoverFromHistory(index) {
   if (!r) return;
   const map = {
     course: 'fCourse', title: 'fTitle', name: 'fName', cls: 'fCls',
-    sid: 'fSid', teacher: 'fTeacher', date: 'fDate', school: 'fSchool',
+    sid: 'fSid', teacher: 'fTeacher', school: 'fSchool',
   };
   for (const [k, id] of Object.entries(map)) {
-    if (r[k] !== undefined) $(id).value = k === 'date' ? isoDay(r[k]) : r[k] || '';
+    if (r[k] !== undefined) $(id).value = r[k] || '';
   }
+  setReportDate();
   if (r.school_font && [...$('fSchoolFont').options].some((o) => o.value === r.school_font)) {
     $('fSchoolFont').value = r.school_font;
   }
@@ -419,7 +436,7 @@ function fillCoverFromHistory(index) {
     $('fSchoolColor').value = r.school_color;
   }
   refreshPreview();
-  toast('已填入历史填写记录');
+  toast('已填入封面记录，实验日期已设为今天');
 }
 
 async function clearCoverHistory() {
@@ -618,7 +635,7 @@ async function makeCover(silent = false) {
 
 /* ---------------- 材料 ---------------- */
 const materialRoleLabels = {
-  task: '任务要求', template: '模板', image: '图片证据', data: '数据记录', extra: '补充说明',
+  task: '任务要求', image: '图片证据', data: '数据记录', extra: '补充说明',
 };
 const allRoles = Object.keys(materialRoleLabels);
 let materialRoleOrder = [...allRoles];
@@ -651,6 +668,7 @@ function isImageMaterial(m) {
 }
 
 function materialRole(m) {
+  if (m?.role === 'template') return 'extra';
   if (m && materialRoleLabels[m.role]) return m.role;
   if (isImageMaterial(m)) return 'image';
   if (['文本', 'Markdown'].includes(String((m && m.kind) || '')) || /\.(md|markdown|txt|csv)$/.test(String((m && m.path) || '').toLowerCase())) return 'data';
@@ -709,6 +727,7 @@ function moveFile(file, role, before = null) {
   if (file === before) return;
   const list = state.materials.filter(m => m !== file);
   file.role = role;
+  if (role !== 'extra') delete file.format_only;
   list.splice(before ? list.indexOf(before) : list.length, 0, file);
   state.materials = list;
   saveMaterialOrder();
@@ -753,8 +772,8 @@ function materialDrag(node, role, file = null) {
 
 function setMaterials(task) {
   state.materials = task.materials || [];
-  materialRoleOrder = task.material_groups ||
-    [...new Set([...state.materials.map(materialRole), ...allRoles])];
+  const groups = task.material_groups || state.materials.map(materialRole);
+  materialRoleOrder = [...new Set([...groups.filter(role => allRoles.includes(role)), ...allRoles])];
   orderRevision++;
   materialSave = Promise.resolve(true);
   orderStatus(!task.material_groups && state.materials.length
@@ -834,7 +853,7 @@ function renderMats() {
         <button class="del" title="移除">×</button>`;
       li.querySelector('.nm').textContent = '#' + numbers.get(m) + '  ' + m.name;
       li.querySelector('.sub').textContent =
-        [m.kind, m.size, m.note, imgCount ? `内嵌图 ${imgCount}` : '']
+        [m.kind, m.size, m.format_only ? '仅供排版参考' : '', m.note, imgCount ? `内嵌图 ${imgCount}` : '']
           .filter(Boolean).join(' · ');
       const select = li.querySelector('.mat-role');
       for (const key of materialRoleOrder) {
@@ -3133,7 +3152,7 @@ function blankTask() {
   renderMats();
   renderTemplate();
   $('coverState').textContent = '尚未生成';
-  $('fDate').value = todayStr();
+  setReportDate();
   $('card2').classList.remove('disabled');
   $('card3').classList.add('disabled');
   enableReplayCard(false);
@@ -3226,7 +3245,7 @@ async function boot() {
     }
     updatePermWarn();
     updateNotePermWarn();
-    if (!$('fDate').value && !state.taskId) $('fDate').value = data.today || todayStr();
+    if (!state.taskId && autoDate) setReportDate();
     renderCoverHistory(data.cover_history || []);
     checkSkillUpdate();
     fillDefaultSteps(true);
@@ -3264,11 +3283,14 @@ async function boot() {
 }
 
 /* ---------------- 事件绑定 ---------------- */
-$('fDate').value = todayStr();
-$('fDate').onchange = () => { $('fDate').value = isoDay($('fDate').value); };
-$('datePicker').onpointerdown = () => { $('datePicker').value = isoDay($('fDate').value); };
+setReportDate();
+window.addEventListener('focus', refreshToday);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshToday(); });
+$('fDate').oninput = () => { autoDate = false; };
+$('fDate').onchange = () => setReportDate($('fDate').value.trim());
+$('datePicker').onpointerdown = () => { $('datePicker').value = isoDay($('fDate').value) || todayStr(); };
 $('datePicker').onchange = () => {
-  $('fDate').value = $('datePicker').value;
+  setReportDate($('datePicker').value);
   schedulePreview();
 };
 renderMats();

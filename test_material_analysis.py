@@ -52,7 +52,7 @@ class MaterialAnalysisTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in self.task.materials], ["task", "image"])
 
     def test_group_order_persists_and_guides_manifest(self):
-        order = ["extra", "image", "task", "data", "template"]
+        order = ["extra", "image", "task", "data"]
         app.apply_material_order(self.task, [
             {"path": self.task.materials[1]["path"], "image_hint": "实测波形"}
         ], order)
@@ -66,8 +66,35 @@ class MaterialAnalysisTests(unittest.TestCase):
         self.assertEqual([r["file"] for r in rows], ["材料/电路仿真截图.png", "材料/第二张.png", "材料/实验数据与建议.md"])
         self.assertEqual([r["order"] for r in rows], [1, 2, 3])
         with self.assertRaises(ValueError):
-            app.apply_material_order(loaded, [], ["image"] * 5)
+            app.apply_material_order(loaded, [], ["image"] * 4)
         self.assertEqual(loaded.material_groups, order)
+
+    def test_old_template_group_is_read_only_until_saved(self):
+        self.assertEqual(app.MATERIAL_ROLE_ORDER, ("task", "image", "data", "extra"))
+        for preset in app.MATERIAL_PRESETS.values():
+            self.assertCountEqual(preset, app.MATERIAL_ROLE_ORDER)
+        old = {"material_groups": ["data", "template", "image", "task", "extra"],
+               "template": {"path": "模板/教师版.docx"},
+               "materials": self.task.materials + [
+                   {"path": "材料/参考.docx", "kind": "Word", "role": "template"}]}
+        path = self.task.path / "task.json"
+        path.write_text(json.dumps(old), "utf8")
+        task = app.Task.load(self.task.path)
+        result = task.public()
+        self.assertEqual(result["material_groups"], ["data", "image", "task", "extra"])
+        self.assertEqual(result["template"], old["template"])
+        self.assertEqual(result["materials"][-1]["role"], "extra")
+        self.assertTrue(result["materials"][-1]["format_only"])
+        self.assertEqual(json.loads(path.read_text("utf8")), old)
+        app.apply_material_order(task, result["materials"], result["material_groups"])
+        task.save(strict=True)
+        self.assertEqual(app.Task.load(task.path).public()["materials"], result["materials"])
+        self.assertEqual(app.default_material_role({"path": "材料/模板.pdf"}), "extra")
+
+    def test_default_date_is_local_today(self):
+        from datetime import date
+        self.assertEqual(app.clean_info({})["date"], date.today().isoformat())
+        self.assertEqual(app.clean_info({"date": " "})["date"], date.today().isoformat())
 
     def test_import_archive_does_not_lose_nested_material(self):
         src = self.task.path / "input.zip"

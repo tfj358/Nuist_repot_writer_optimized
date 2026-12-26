@@ -1065,7 +1065,6 @@ COURSES = [
 
 MATERIAL_ROLE_LABELS = {
     "task": "任务要求",
-    "template": "模板",
     "image": "图片证据",
     "data": "数据记录",
     "extra": "补充说明",
@@ -1083,7 +1082,7 @@ def default_material_role(entry: dict) -> str:
     if re.search(r"任务书|指导书|实验要求|评分标准", name):
         return "task"
     if "模板" in name:
-        return "template"
+        return "extra"
     if kind in ("文本", "Markdown") or suffix in TEXT_EXT or suffix in ENG_TEXT_EXT:
         return "data"
     if kind in ("PDF", "Word", "PPT"):
@@ -1093,14 +1092,21 @@ def default_material_role(entry: dict) -> str:
 
 MATERIAL_PRESETS = {
     "report": MATERIAL_ROLE_ORDER,
-    "engineering": ("task", "template", "image", "extra", "data"),
-    "data": ("task", "data", "image", "template", "extra"),
+    "engineering": ("task", "image", "extra", "data"),
+    "data": ("task", "data", "image", "extra"),
 }
 
 
 def valid_groups(groups):
     return (isinstance(groups, (list, tuple)) and len(groups) == len(MATERIAL_ROLE_ORDER)
             and all(key in groups for key in MATERIAL_ROLE_ORDER))
+
+
+def report_groups(groups):
+    """Remove only the retired group, preserving the user's relative order."""
+    if isinstance(groups, (list, tuple)) and groups.count("template") == 1:
+        groups = [key for key in groups if key != "template"]
+    return list(groups) if valid_groups(groups) else None
 
 
 def ordered_materials(t: "Task") -> list:
@@ -1110,9 +1116,14 @@ def ordered_materials(t: "Task") -> list:
     rows = []
     for item in t.materials:
         role = item.get("role")
-        if role not in MATERIAL_ROLE_ORDER:
+        if role == "template":
+            role = "extra"
+        elif role not in MATERIAL_ROLE_ORDER:
             role = default_material_role(item)
         row = dict(item, role=role)
+        if item.get("role") == "template" or (
+                not item.get("role") and role == "extra" and "模板" in Path(item["path"]).stem):
+            row["format_only"] = True
         if Path(item["path"]).suffix.lower() in IMG_EXT:
             row.setdefault("image_hint", "")
         else:
@@ -1128,8 +1139,10 @@ def ordered_materials(t: "Task") -> list:
 def apply_material_order(t: "Task", items: list, groups=None) -> list:
     if t.is_note or not isinstance(items, list):
         raise ValueError("只支持实验报告材料列表")
-    if groups is not None and not valid_groups(groups):
-        raise ValueError("请完整排列五个材料组")
+    if groups is not None:
+        groups = report_groups(groups)
+        if groups is None:
+            raise ValueError("请完整排列四个材料组")
     by_path = {m["path"]: m for m in ordered_materials(t)}
     result = []
     for entry in items:
@@ -1137,8 +1150,12 @@ def apply_material_order(t: "Task", items: list, groups=None) -> list:
         if row is None:
             raise ValueError("材料列表已变化，请重新载入任务")
         role = entry.get("role", row["role"])
+        if role == "template" and row.get("format_only"):
+            role = "extra"
         if role not in MATERIAL_ROLE_ORDER:
             raise ValueError("未知材料组")
+        if role != "extra":
+            row.pop("format_only", None)
         row["role"] = role
         if "image_hint" in row and "image_hint" in entry:
             row["image_hint"] = str(entry["image_hint"] or "").strip()[:200]
@@ -2290,8 +2307,8 @@ class Task:
                 kind=data.get("kind") or "report")
         t.opts = data.get("opts") or {}
         t.materials = data.get("materials") or []
-        if not t.is_note and valid_groups(data.get("material_groups")):
-            t.material_groups = data["material_groups"]
+        if not t.is_note:
+            t.material_groups = report_groups(data.get("material_groups"))
         t.template = data.get("template") or None
         t.review = data.get("review") or {}
         t.last_usage = data.get("last_usage") or {}
@@ -3688,6 +3705,7 @@ def analyze_materials(t: Task):
             "pages": m.get("pages"),
             "note": m.get("note", ""),
             "phase": m["role"],
+            "format_only": bool(m.get("format_only")),
         }
         rows.append(row)
         if (ext in TEXT_EXT or ext in ENG_TEXT_EXT) and m.get("role") == "data":
@@ -3719,7 +3737,7 @@ def analyze_materials(t: Task):
         "rules": [
             "文件名和大标题只用于快速定位，不能单独作为实验事实",
             "每张图片必须先查看原图，确认内容、工况和可放置章节",
-            "严格按序号读取，不因文件扩展名调整顺序。模板组仅作格式参考。",
+            "严格按序号读取，不因文件扩展名调整顺序。实验报告模板和标注为仅供排版的材料不作实验事实来源。",
             "与正文没有明确证据关系的图片放入附录或制作说明，不强行塞入正文",
         ],
     }
@@ -3728,6 +3746,8 @@ def analyze_materials(t: Task):
     lines = ["# 材料分析（课程感知排序）", "", "## 用户指定读取顺序", "1. 按材料组和组内顺序读取文件名、文档标题和页数。", "2. 逐张查看图片，使用图片用途提示确认正文或附录位置。", "3. 以列表序号为准，数据记录按所在位置读取。", "4. 基于上述结果写报告结构规划，再生成正文。", "", "## 文档总览"]
     for r in rows:
         hints = "；".join(r["filename_title_hints"]) or "未提取到标题提示"
+        if r["format_only"]:
+            hints = "仅供排版参考，不作实验事实来源 · " + hints
         lines.append(f"- {r['order']}. {r['file']} | {r['group']} | {r['kind']} | 标题提示：{hints} | 阶段：{r['phase']}")
     lines += ["", "## 图片路由提示"]
     if images:
@@ -4571,6 +4591,8 @@ def build_resume_prompt(t: Task, opts: dict, reason: str) -> str:
         if m.get("text"):
             line += f"；文本副本：`{m['text']}`"
         line += " · " + MATERIAL_ROLE_LABELS[m["role"]]
+        if m.get("format_only"):
+            line += " · 仅供排版参考"
         if m.get("image_hint"):
             line += " · 图片用途 " + m["image_hint"]
         mat_lines.append(line)
@@ -6300,7 +6322,7 @@ def clean_info(info: dict) -> dict:
     out = {}
     for k in ("course", "title", "name", "cls", "sid", "teacher", "date"):
         out[k] = str(info.get(k) or "").strip()
-    out["date"] = norm_date(out["date"])
+    out["date"] = norm_date(out["date"]) or datetime.now().strftime("%Y-%m-%d")
     # 封面校名样式：文字、字体、颜色（留空表示用 config.json 的默认值）
     out["school"] = str(info.get("school") or "").strip()[:60]
     font = str(info.get("school_font") or "").strip()

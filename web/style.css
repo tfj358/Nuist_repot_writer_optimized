@@ -486,12 +486,18 @@ textarea { resize: vertical; line-height: 1.6; }
 }
 .date-field { position: relative; }
 .date-field #fDate { padding-right: 42px; }
-.date-field #datePicker {
-  position: absolute; top: 1px; right: 2px; bottom: 1px; width: 36px; padding: 0 8px;
-  color: transparent; border: 0; background: transparent; cursor: pointer;
+.date-icon {
+  position: absolute; top: 50%; right: 10px; transform: translateY(-50%);
+  width: 21px; height: 21px; color: var(--ink-2); pointer-events: none;
 }
-#datePicker::-webkit-datetime-edit { display: none; }
-#datePicker::-webkit-calendar-picker-indicator { cursor: pointer; padding: 8px; margin: auto; }
+.date-field #datePicker {
+  position: absolute; top: 0; right: 0; width: 41px; height: 100%;
+  padding: 0; border: 0; opacity: 0; cursor: pointer;
+}
+#datePicker::-webkit-calendar-picker-indicator {
+  position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; margin: 0; cursor: pointer;
+}
+.date-field:has(#datePicker:focus-visible) .date-icon { outline: 2px solid var(--blue); outline-offset: 3px; }
 #orderStatus { margin: 6px 2px 0; }
 #orderStatus.error { color: var(--red); }
 #matList .mat-group-title { display: flex; align-items: center; gap: 5px; padding: 4px 0; }

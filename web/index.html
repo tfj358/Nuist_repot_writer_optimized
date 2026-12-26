@@ -56,7 +56,7 @@
         </select>
         <button class="btn link small" id="btnClearCoverHistory" hidden>清除记录</button>
       </div>
-      <div class="cover-hint muted">所有封面字段均为可选；留空的字段不会出现在封面上。课程名和实验名都留空时，标题显示为「实验报告」。</div>
+      <div class="cover-hint muted">实验日期默认填入今天，可点击日历修改。其他字段留空时不显示。课程名和实验名都留空时，标题显示为「实验报告」。</div>
       <div class="form-grid">
         <div class="field wide school-field">
           <span>封面校名 <i class="opt">可选</i></span>
@@ -103,6 +103,10 @@
           <span><label for="fDate">实验日期</label></span>
           <div class="date-field">
             <input id="fDate" type="text" placeholder="年-月-日" maxlength="14" autocomplete="off">
+            <svg class="date-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="16" rx="2.5"/>
+              <path d="M7.5 3v4m9-4v4M3 10h18M8 14h1m3 0h1m3 0h.1M8 17.5h1m3 0h1"/>
+            </svg>
             <input id="datePicker" aria-label="从日历选择实验日期" type="date">
           </div>
         </div>
