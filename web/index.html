@@ -24,6 +24,8 @@
   </nav>
   <div class="topbar-actions">
     <span class="state-pill" id="statePill" data-state="idle">未开始</span>
+    <button class="btn primary small" id="btnNewReport">＋ 新建报告</button>
+    <button class="btn ghost small" id="btnNewNotes">＋ 新建笔记</button>
     <button class="btn ghost" id="btnConfig">⚙ 设置</button>
     <button class="btn ghost" id="btnHistory">历史任务</button>
     <button class="btn ghost" id="btnQuit">退出</button>
@@ -330,6 +332,8 @@ kill              # 关闭启动的软件"></textarea>
           <span>输出</span>
           <label class="chk"><input type="checkbox" id="fContent" checked> 独立核对实验要求、计算和原理，尝试修订正文一次</label>
           <span class="muted small">额外消耗模型 Token。复核会读取正文、材料文本、证据笔记和最多 4 张扫描页。</span>
+          <label class="chk"><input type="checkbox" id="fPhotos"> 独立核对实验原图与报告（可选）</label>
+          <span class="muted small">开启后将分批发送实验图片、内嵌图、图片用途和正文摘录给复核模型，每批最多 4 张。需支持图片输入，额外消耗 Token。请先移除敏感内容。</span>
           <label class="chk"><input type="checkbox" id="fPdf" checked> 同时导出 PDF</label>
           <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并自动修订一次（额外消耗模型 Token）</label>
         </div>
@@ -339,7 +343,7 @@ kill              # 关闭启动的软件"></textarea>
           <span class="muted small">累计用量达 80% 时提醒，达预算后停止发起新复核。正在执行的请求可能超额。</span>
         </label>
         <label class="field wide">
-          <span>复核模型（内容和 PDF）</span>
+          <span>复核模型（内容、原图和 PDF）</span>
           <select id="reviewModel"><option value="">沿用写作模型及思考强度</option></select>
         </label>
         <label class="field wide">
@@ -372,6 +376,7 @@ kill              # 关闭启动的软件"></textarea>
       <div class="warn-line" id="permWarn" hidden></div>
 
       <div class="run-bar">
+        <details class="input-summary"><summary>核对课程、材料顺序与图片用途</summary><div id="reportSummary"></div></details>
         <button class="btn primary big" id="btnRun">🚀 开始写报告</button>
         <button class="btn ghost" id="btnPause" hidden>暂停</button>
         <button class="btn danger" id="btnCancel" hidden>中止</button>
@@ -620,6 +625,7 @@ kill              # 关闭启动的软件"></textarea>
       <div class="warn-line" id="nPermWarn" hidden></div>
 
       <div class="run-bar">
+        <details class="input-summary"><summary>核对课件范围与所选章节</summary><div id="notesSummary"></div></details>
         <button class="btn primary big" id="nRun">🚀 开始写笔记</button>
         <button class="btn ghost" id="nPause" hidden>暂停</button>
         <button class="btn danger" id="nCancel" hidden>中止</button>
@@ -703,7 +709,24 @@ kill              # 关闭启动的软件"></textarea>
     <div class="modal-head"><span id="modalTitle">历史任务</span>
       <button class="btn ghost small" id="modalClose">关闭</button>
     </div>
+    <div class="history-tools">
+      <input id="historyQuery" type="search" placeholder="搜索课程、实验名称或日期" aria-label="搜索历史任务">
+      <select id="historyKind" aria-label="任务类型"><option value="">全部类型</option><option value="report">实验报告</option><option value="notes">复习笔记</option></select>
+    </div>
     <div class="modal-body" id="modalBody"></div>
+    <div class="history-tools"><button class="btn ghost small" id="historyPrev">上一页</button><span class="muted" id="historyCount"></span><button class="btn ghost small" id="historyNext">下一页</button></div>
+  </div>
+</div>
+
+<div class="modal" id="newModal" hidden role="dialog" aria-labelledby="newTitle">
+  <div class="modal-box">
+    <div class="modal-head"><span id="newTitle">新建任务</span><button class="btn ghost small" id="newCancel">取消</button></div>
+    <div class="modal-body new-choices">
+      <p class="muted">新任务不会带入上次的材料、附加要求或结果。请先保存尚未提交的内容。</p>
+      <button class="btn primary" id="newBlank">全新空白任务</button>
+      <button class="btn ghost" id="newIdentity">复用封面个人信息</button>
+      <button class="btn ghost" id="newCourse">复用课程与模型设置</button>
+    </div>
   </div>
 </div>
 

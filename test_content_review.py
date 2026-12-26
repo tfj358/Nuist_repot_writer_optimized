@@ -210,7 +210,10 @@ class NoteContentTests(unittest.TestCase):
         self.assertEqual(restored.opts['review_effort'], 'high')
         self.assertEqual(restored.review['content'], result['review']['content'])
         self.assertIn('已修订正文', (self.task.out_dir / '制作说明.md').read_text('utf8'))
-        with patch.object(app, 'export_pdf', return_value={'ok': True}):
+        def export(src):
+            src.with_suffix('.pdf').write_bytes(b'PDF')
+            return {'ok': True}
+        with patch.object(app, 'export_pdf', export):
             pdf = app.export_notes(restored, 'pdf', {})
         self.assertEqual(pdf['review']['content'], result['review']['content'])
 

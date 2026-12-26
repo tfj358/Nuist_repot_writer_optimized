@@ -17,24 +17,29 @@ RENDERER = Path(__file__).parent / 'tools' / 'render-pages.ps1'
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
-def render(pdf, folder, *, mask_cover=False):
+def render(pdf, folder, *, mask_cover=False, numbers=None):
     folder.mkdir(parents=True, exist_ok=False)
+    extra = []
+    if numbers:
+        selected = folder / 'pages.txt'
+        selected.write_text(''.join(f'{int(n)}\n' for n in numbers), 'ascii')
+        extra = ['-PageList', str(selected.resolve())]
     result = subprocess.run([
         'powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', str(RENDERER.resolve()), str(pdf.resolve()), str(folder.resolve())
+        '-File', str(RENDERER.resolve()), str(pdf.resolve()), str(folder.resolve()), *extra
     ], capture_output=True, timeout=180, creationflags=HIDDEN)
     if result.returncode or not result.stdout.strip().isdigit():
         raise RuntimeError('Windows PDF 渲染失败，请检查文件是否加密或损坏')
-    pages = [folder / f'page-{n:04}.png' for n in range(1, int(result.stdout) + 1)]
+    pages = [folder / f'page-{n:04}.png' for n in (numbers or range(1, int(result.stdout) + 1))]
     if not pages:
         raise ValueError('PDF 没有页面')
     for index, path in enumerate(pages):
         with Image.open(path) as image:
             image.load()
-            if mask_cover and index == 0:
+            if index < int(mask_cover):
                 # Preserve large layout blocks without exposing cover text to the vision tool.
-                preview = image.resize((64, 90)).resize(image.size)
-        if mask_cover and index == 0:
+                preview = image.resize((24, 32)).resize(image.size)
+        if index < int(mask_cover):
             preview.save(path)
     return pages
 
@@ -186,7 +191,7 @@ def reusable_pages(initial, current, first):
 def inspect_pages(pages, ask, stage, label, *, notes=False, findings=None, reused=()):
     context = ('这是复习笔记，首页含封面和目录，目录可能跨页。模板采用无页码的章节目录，章节和附录各自另起一页，'
                '允许章末留白。检查章节标题、表格、公式、插图和附录。'
-               if notes else '第 1 页为模糊封面，仅查整体布局，忽略模糊。正文从第 2 页开始。')
+               if notes else '开头的模糊页为封面，仅查整体布局，忽略模糊。')
     if findings is None:
         findings = {}
     findings.update({page.name: 'PASS' if page.name in reused else 'UNVERIFIED' for page in pages})
@@ -231,6 +236,18 @@ def publish_pair(candidate, target, folder):
         raise
 
 
+def body_boundary(nodes, legacy_break=False):
+    marks = [i for i, node in enumerate(nodes)
+             if node.xpath('./w:pPr/w:sectPr')]
+    if len(marks) == 1:
+        return marks[0]
+    if marks and nodes[marks[-1]].xpath('./w:bookmarkStart[@w:name="RWCoverEnd"]'):
+        return marks[-1]
+    if not marks and legacy_break:
+        return next((i for i, node in enumerate(nodes) if node.xpath('.//w:br[@w:type="page"]')), None)
+    return None
+
+
 def repair_layout(candidate, issues, ask, workspace, *, notes=False):
     from docx import Document
     from docx.oxml.ns import qn
@@ -238,8 +255,7 @@ def repair_layout(candidate, issues, ask, workspace, *, notes=False):
 
     doc = Document(candidate)
     body = list(doc.element.body)
-    boundary = -1 if notes else next((i for i, node in enumerate(body) if node.xpath(
-        './/w:br[@w:type="page"] | ./w:pPr/w:sectPr')), None)
+    boundary = -1 if notes else body_boundary(body, legacy_break=True)
     if boundary is None:
         raise ValueError('无法定位封面结束位置，保留初稿')
     indices = {node: i for i, node in enumerate(body)}
@@ -321,7 +337,10 @@ def review(target, work, ask, stage, export, report, canceled, *, notes=False):
             raise ValueError('复核期间原文件已变化，请重新核对')
 
     folder = Path(tempfile.mkdtemp(prefix='review-', dir=work))
-    initial = render(target.with_suffix('.pdf'), folder / 'initial', mask_cover=not notes)
+    covers = 0 if notes else report.get('cover_pages', 1)
+    if not notes and not covers:
+        raise ValueError('无法确认封面页数，未发送报告页图')
+    initial = render(target.with_suffix('.pdf'), folder / 'initial', mask_cover=covers)
     first = report['initial'] = {}
     inspect_pages(initial, ask, stage, '复核', notes=notes, findings=first)
     check_originals()
@@ -329,7 +348,7 @@ def review(target, work, ask, stage, export, report, canceled, *, notes=False):
     if not issues:
         report.update(status='passed', message=f'已复核 {len(first)} 页{suffix}')
         return
-    if any('UNVERIFIED' in v.upper() for v in issues.values()) or (not notes and 'page-0001.png' in issues):
+    if any('UNVERIFIED' in v.upper() for v in issues.values()) or any(p.name in issues for p in initial[:covers]):
         report.update(status='manual', message='封面或页面需人工确认，已保留初稿')
         return
     stage('正在修订排版（最多一次）')
@@ -346,9 +365,12 @@ def review(target, work, ask, stage, export, report, canceled, *, notes=False):
     if candidate.read_bytes() == target.read_bytes():
         raise ValueError('修订未产生有效改动，保留初稿')
     stage('正在重新导出修订版 PDF')
-    if not export(candidate).get('ok'):
+    exported = export(candidate)
+    if not exported.get('ok'):
         raise RuntimeError('修订版 PDF 导出失败，保留初稿')
-    pages = render(candidate.with_suffix('.pdf'), folder / 'recheck', mask_cover=not notes)
+    if not notes and exported.get('cover_pages', covers) != covers:
+        raise ValueError('封面范围发生变化，保留原稿')
+    pages = render(candidate.with_suffix('.pdf'), folder / 'recheck', mask_cover=covers)
     final = report['recheck'] = {}
     reused = report['reused_pages'] = reusable_pages(initial, pages, first)
     stage(f'复用 {len(reused)} 页通过记录，送检 {len(pages) - len(reused)} 页')

@@ -1,4 +1,4 @@
-param([string]$Pdf, [string]$Destination, [int]$Width = 1440)
+param([string]$Pdf, [string]$Destination, [int]$Width = 1440, [string]$PageList = "")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
@@ -12,7 +12,11 @@ function Await-Result($Job, $Type) {
 }
 $file = Await-Result ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Pdf)) ([Windows.Storage.StorageFile])
 $doc = Await-Result ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-for ($i = 0; $i -lt $doc.PageCount; $i++) {
+$indices = if ($PageList) {
+    Get-Content -LiteralPath $PageList | ForEach-Object { ([int]$_) - 1 }
+} else { 0..($doc.PageCount - 1) }
+foreach ($i in $indices) {
+    if ($i -lt 0 -or $i -ge $doc.PageCount) { throw 'Page out of range' }
     $page = $doc.GetPage($i)
     $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
     try {

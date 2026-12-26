@@ -64,7 +64,7 @@ def record(usage, raw, driver, stage):
 
 
 def cached_pdf(path, page_range, sparse, extract, root):
-    digest = hashlib.sha256(('pdf-v2\0' + page_range).encode())
+    digest = hashlib.sha256(('pdf-v3\0' + page_range).encode())
     with path.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)

@@ -236,13 +236,14 @@ function createModelControls(taskState) {
   function updateModelHint() {
     const model = models.find(m => m.id === modelSelect.value);
     const hint = modelHint;
-    const reviewing = $(notes ? 'nPdf' : 'fPdf').checked && $(notes ? 'nReview' : 'fReview').checked;
+    const reviewing = (!notes && $('fPhotos').checked) ||
+      ($(notes ? 'nPdf' : 'fPdf').checked && $(notes ? 'nReview' : 'fReview').checked);
     const pics = taskState.materials.some(m => m.kind === '图片' || m.images?.length || m.scan_pages?.length);
     hint.style.color = (pics || reviewing) && model?.images === false ? 'var(--red)' : '';
     const reviewer = models.find(m => m.id === reviewModel.value) || model;
     if (reviewing && reviewer?.images === false) {
       hint.style.color = 'var(--red)';
-      hint.textContent = '复核模型需要支持图片输入才能逐页复核 PDF';
+      hint.textContent = '复核模型需要支持图片输入才能核对原图或 PDF';
     } else if (!model) {
       hint.textContent = hint.dataset.note || '使用当前执行器的模型、渠道与思考设置';
     } else if (model.images === false) {
@@ -310,7 +311,57 @@ function toast(msg, ms = 2600) {
   el._t = setTimeout(() => (el.hidden = true), ms);
 }
 
+const versions = new Map();
+const reportDrafts = new Map();
+let noteWrites = 0, noteQueue = Promise.resolve(), starting = false, switching = false;
+function busyUI() {
+  return importing || noteWrites || starting || switching || state.running || noteState.running || rstate.running;
+}
+function queueNote(action) {
+  if (noteState.running || starting || switching) return toast('请先等待当前操作结束');
+  noteWrites++;
+  $('nRun').disabled = true;
+  noteQueue = noteQueue.then(action).catch(e => toast(e.message, 6000)).finally(() => {
+    noteWrites--;
+    if (!noteWrites) renderNoteMats();
+  });
+  return noteQueue;
+}
+async function summarizeInputs(note) {
+  const key = note ? 'notesSummary' : 'reportSummary';
+  const ticket = $(key).ticket = Symbol();
+  const lines = [];
+  const materials = note ? noteState.materials : state.materials;
+  if (note) {
+    lines.push('课程 · ' + $('nCourse').value, '章节 · ' + (collectNoteChaptersForRun().join('、') || '全部章节'));
+  } else {
+    const params = new URLSearchParams({course: $('fCourse').value, title: $('fTitle').value, key: $('fCourseKey').value});
+    try { lines.push('课程资源 · ' + (await api('/api/course-preview?' + params)).course); }
+    catch (err) { lines.push(err.message); }
+    lines.push('正文模板 · ' + (state.template?.name || '按课程或通用规则'));
+    if ($('pasteText').value.trim()) lines.push('另有粘贴材料 ' + $('pasteText').value.trim().length + ' 字');
+  }
+  for (const [i, m] of materials.entries()) {
+    const role = note ? (noteRoleOf(m) === 'paper' ? '试卷' : '课件') : materialRoleLabels[materialRole(m)];
+    lines.push([String(i+1) + '. ' + role, m.name, m.format_only && '仅供排版', m.image_hint,
+      m.range && '页码 ' + m.range].filter(Boolean).join(' · '));
+  }
+  if ($(key).ticket === ticket) $(key).textContent = lines.join('\n');
+}
+
+async function launchOnce(action) {
+  if (busyUI()) return toast('当前操作还未完成，请稍候');
+  starting = true;
+  try { await action(); } catch (error) { toast(error.message, 6000); }
+  finally { starting = false; }
+}
+
 async function api(path, opts = {}) {
+  if (opts.method === 'POST') {
+    const match = path.match(/^\/api\/task\/([^/]+)\/(upload|materials|template|run|resume|replay\/start|note\/export)/);
+    const tid = match?.[1] || (path === '/api/cover' ? state.taskId : path === '/api/note/task' ? noteState.taskId : null);
+    if (versions.has(tid)) opts.headers = {...opts.headers, 'X-Material-Version': versions.get(tid)};
+  }
   const res = await fetch(path, opts);
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
@@ -319,6 +370,8 @@ async function api(path, opts = {}) {
       throw new Error('连接到了旧版后台，请从桌面重新打开 ReportWriter。');
     }
     if (data.ok === false) throw new Error(data.error || '请求失败');
+    if (data.taskId && data.material_version) versions.set(data.taskId, data.material_version);
+    if (opts.method === 'POST' && data.task?.material_version) versions.set(data.task.id, data.task.material_version);
     return data;
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -646,7 +699,7 @@ let dragging = null;
 let importing = false;
 
 async function editMaterials(action) {
-  if (importing || state.running || rstate.running) return toast('请等待当前操作完成');
+  if (importing || switching || state.running || rstate.running) return toast('请等待当前操作完成');
   importing = true;
   $('matList').inert = true;
   document.querySelector('.material-orderbar').inert = true;
@@ -771,6 +824,7 @@ function materialDrag(node, role, file = null) {
 }
 
 function setMaterials(task) {
+  if (task.material_version) versions.set(task.id, task.material_version);
   state.materials = task.materials || [];
   const groups = task.material_groups || state.materials.map(materialRole);
   materialRoleOrder = [...new Set([...groups.filter(role => allRoles.includes(role)), ...allRoles])];
@@ -810,6 +864,7 @@ function renderTemplate() {
 }
 
 function renderMats() {
+  if ($('reportSummary').parentElement.open) summarizeInputs(false);
   const ul = $('matList');
   ul.innerHTML = '';
   document.querySelectorAll('[data-material-preset]').forEach(button => {
@@ -893,6 +948,20 @@ async function removeMat(path) {
 }
 
 function applyTask(task, restore = false) {
+  clearInterval(state.timer);
+  state.logSeq = 0;
+  state.lastFiles = [];
+  state.pasteAtRun = '';
+  $('result').hidden = true;
+  $('resultTitle').textContent = '';
+  $('resultActions').replaceChildren();
+  $('reviewResult').replaceChildren();
+  $('pauseBox').hidden = $('logbox').hidden = true;
+  $('log').textContent = '';
+  $('matWarn').hidden = true;
+  $('folderPath').value = '';
+  resetProgress();
+  resetReplayUI();
   state.taskId = task.id;
   setMaterials(task);
   state.template = task.template || null;
@@ -907,8 +976,10 @@ function applyTask(task, restore = false) {
   $('fReview').checked = $('fPdf').checked && o.review_pdf !== false;
   $('fContent').checked = o.content_review !== false;
   $('fBudget').value = o.token_budget || '';
-  if (o.course_key) $('fCourseKey').value = o.course_key;
-  if (o.permission_mode) $('fPermission').value = o.permission_mode;
+  $('fCourseKey').value = o.course_key || 'auto';
+  $('fPermission').value = o.permission_mode || 'workspace-write';
+  $('fPhotos').checked = !!o.image_review;
+  $('fApiKey').value = '';
   if (restore) {
     $('fDriver').value = o.driver || 'dsh';
     reportModels.loadModels(o);
@@ -916,7 +987,11 @@ function applyTask(task, restore = false) {
   reportModels.updateDriverUI();
   reportModels.updateModelHint();
   updatePermWarn();
-  if (o.extra) $('fExtra').value = o.extra;
+  const draft = reportDrafts.get(task.id);
+  $('fExtra').value = draft?.extra ?? o.extra ?? '';
+  $('pasteText').value = draft?.paste ?? o.paste_text ?? '';
+  $('card3').classList.toggle('disabled', !task.cover);
+  if (!task.cover) $('coverState').textContent = '尚未生成';
   if (task.cover) {
     const kind = state.coverTemplate ? '课程模板' : '内置模板';
     $('coverState').textContent = `已生成 · ${kind}${task.info.course ? ' · ' + task.info.course : ''}`;
@@ -940,9 +1015,11 @@ function applyTask(task, restore = false) {
     $('previewFoot').textContent = '预览按本机字体渲染，最终以生成的 DOCX 为准';
   }
   state.coverKey = task.cover ? coverKey(readInfo()) : null;
+  $('rExe').value = $('rArgs').value = $('rWindow').value = '';
+  fillDefaultSteps(true);
   if (task.replay) replayRestore(task.replay);
   loadReplayEnv();
-  replayLog(task);
+  if (!rstate.running) return replayLog(task);
 }
 
 /* 载入历史任务时把日志和产物也恢复出来 */
@@ -955,8 +1032,8 @@ async function replayLog(task) {
     lines = d.lines || [];
     runState = d.state || runState;
     pauseReason = d.pause_reason || pauseReason;
+    if (state.taskId !== task.id || state.running) return;
     state.logSeq = d.total || 0;
-    if (state.taskId !== task.id) return;
     if (d.usage) setUsage(d.usage);
     if (d.progress && (d.state === 'running' || d.progress.pct > 0)) setProgress(d.progress);
     if (lines.length) {
@@ -996,7 +1073,7 @@ async function replayLog(task) {
     showPaused(pauseReason);
   } else if (files.length) {
     showResult(files, task.progress?.review);
-    resetRunUI('done', '已完成');
+    resetRunUI('done', task.progress?.complete === false ? '部分完成' : '已完成');
   } else {
     resetRunUI('idle', '未开始');
   }
@@ -1176,6 +1253,7 @@ async function runTask() {
         export_pdf: $('fPdf').checked,
         review_pdf: $('fReview').checked,
         content_review: $('fContent').checked,
+        image_review: $('fPhotos').checked,
         token_budget: $('fBudget').value,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
@@ -1258,6 +1336,7 @@ async function resumeTask() {
         export_pdf: $('fPdf').checked,
         review_pdf: $('fReview').checked,
         content_review: $('fContent').checked,
+        image_review: $('fPhotos').checked,
         token_budget: $('fBudget').value,
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
@@ -1305,40 +1384,64 @@ function appendLog(lines) {
   box.scrollTop = box.scrollHeight;
 }
 
-async function pollLog() {
-  clearInterval(state.timer);
-  state.timer = setInterval(async () => {
+function monitor(owner, label, route, consume) {
+  clearTimeout(owner.timer);
+  const task = owner === rstate ? state : owner;
+  const id = task.taskId;
+  const ticket = owner.pollTicket = Symbol();
+  const active = () => owner.pollTicket === ticket && task.taskId === id && owner.running;
+  let failures = 0;
+  async function tick() {
+    if (!active()) return;
     try {
-      const data = await api(`/api/task/${state.taskId}/log?from=${state.logSeq}`);
-      if (data.lines.length) {
-        appendLog(data.lines);
-        state.logSeq = data.total;
+      const reply = await api('/api/task/' + id + '/' + route + '?from=' + owner.logSeq,
+        {signal: AbortSignal.timeout(20000)});
+      if (!active()) return;
+      if (failures) $(label).textContent = '已恢复连接';
+      failures = 0;
+      await consume(reply);
+    } catch (err) {
+      if (!active()) return;
+      failures++;
+      $(label).textContent = '正在重连（第 ' + failures + ' 次）';
+      if (failures >= 6) {
+        owner.running = false;
+        if (owner === rstate) { setReplayRunning(false); setState('idle','状态未知'); }
+        else (owner === noteState ? resetNoteRunUI : resetRunUI)('failed', '状态未知');
+        toast('暂时无法确认后台状态，请从历史任务恢复。后台任务可能仍在运行。', 9000);
+        return;
       }
-      state.lastFiles = data.files || [];
-      if (data.progress) setProgress(data.progress);
-      setUsage(data.usage);
-      if (data.state !== 'running') {
-        clearInterval(state.timer);
-        state.running = false;
-        if (data.state === 'done') {
-          resetRunUI('done', '已完成');
-          showResult(data.files || [], data.progress?.review);
-        } else if (data.state === 'paused') {
-          resetRunUI('paused', '已暂停');
-          showPaused(data.pause_reason || '');
-        } else if (data.state === 'canceled') {
-          resetRunUI('idle', '已中止');
-        } else {
-          resetRunUI('failed', '失败');
-          $('logState').textContent = '失败，看日志最后几行';
-        }
-      }
-    } catch (e) {
-      clearInterval(state.timer);
-      state.running = false;
-      resetRunUI('failed', '连接中断');
     }
-  }, 1200);
+    if (active()) owner.timer = setTimeout(tick, Math.min(8000, 1100 * (2 ** failures)));
+  }
+  owner.timer = setTimeout(tick, 700);
+}
+
+function pollLog() {
+  monitor(state, 'logState', 'log', async data => {
+    if (data.lines.length) {
+      appendLog(data.lines);
+      state.logSeq = data.total;
+    }
+    state.lastFiles = data.files || [];
+    if (data.progress) setProgress(data.progress);
+    setUsage(data.usage);
+    if (data.state !== 'running') {
+      state.running = false;
+      if (data.state === 'done') {
+        resetRunUI('done', data.progress?.complete === false ? '部分完成' : '已完成');
+        showResult(data.files || [], data.progress?.review);
+      } else if (data.state === 'paused') {
+        resetRunUI('paused', '已暂停');
+        showPaused(data.pause_reason || '');
+      } else if (data.state === 'canceled') {
+        resetRunUI('idle', '已中止');
+      } else {
+        resetRunUI('failed', '失败');
+        $('logState').textContent = '失败，看日志最后几行';
+      }
+    }
+  });
 }
 
 function formatDuration(sec) {
@@ -1490,8 +1593,22 @@ function showPaused(reason) {
 
 function showReview(result, review = {}) {
   result.hidden = !review.message;
-  const warning = ['manual', 'unverified', 'canceled'].includes(review.status);
+  const warning = [review.status, review.content?.status, review.photos?.status]
+    .some(x => ['manual','unverified','canceled'].includes(x));
   result.textContent = (warning ? '⚠ ' : '') + (review.message || '');
+  if (review.photos) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = review.photos.message;
+    details.appendChild(summary);
+    details.open = ['manual', 'unverified'].includes(review.photos.status);
+    for (const item of review.photos.items || []) {
+      const row = document.createElement('div');
+      row.textContent = [item.path, item.caption, item.finding, item.excerpt ? '使用正文摘录' : ''].filter(Boolean).join(' · ');
+      details.appendChild(row);
+    }
+    result.appendChild(details);
+  }
   const content = review.content;
   if (content) {
     const labels = {pass: '通过', issue: '有问题', unknown: '待核对'};
@@ -1559,6 +1676,7 @@ function showResult(files, review = {}) {
     b.onclick = fn;
     actions.appendChild(b);
   };
+  if (docx && review.pdf_requested && !pdf) $('resultTitle').textContent = '⚠ Word 已生成，PDF 未完成';
   if (docx) mk('📖 打开报告', 'primary', () => openTarget('docx'));
   if (pdf) mk('📕 打开 PDF', 'ghost', () => openTarget('pdf'));
   if (docx && !pdf) mk('导出 PDF', 'ghost', exportPdf);
@@ -1647,7 +1765,7 @@ function renderNoteMats() {
   render($('nPaperList'), groups.paper, '没有往年试卷（可选）：将按课件强调程度估算重点');
   const has = groups.courseware.length > 0;
   const paused = !$('nPauseBox').hidden;
-  $('nRun').disabled = !has || noteState.running || !noteState.skillOk || paused;
+  $('nRun').disabled = !has || !!noteWrites || noteState.running || !noteState.skillOk || paused;
   if (!noteState.skillOk) {
     $('nRunHint').textContent = '没找到 exam-cram-notes skill：先在 config.json 配置 note_skill_root';
   } else {
@@ -1684,6 +1802,7 @@ function collectNoteChaptersForRun() {
 }
 
 function setNoteChapterState() {
+  if ($('notesSummary').parentElement.open) summarizeInputs(true);
   const selected = collectNoteChapters();
   const total = noteState.chapterCandidates.length;
   const hasCustom = $('nChapterCustom').value.trim().length > 0;
@@ -1763,9 +1882,10 @@ async function loadNoteChapters() {
     preferred = null;
   }
   const seq = ++noteState.chapterSeq;
+  const expectedTask = noteState.taskId;
   try {
     const d = await api(`/api/task/${noteState.taskId}/chapters`);
-    if (seq !== noteState.chapterSeq) return;
+    if (seq !== noteState.chapterSeq || expectedTask !== noteState.taskId) return;
     noteState.savedChapters = null;
     renderNoteChapters(d.chapters || [], preferred);
   } catch (e) {
@@ -1829,11 +1949,15 @@ async function noteEnsureTask() {
 
 function applyNoteTask(task, syncFields = true) {
   noteState.taskId = task.id;
+  if (task.material_version) versions.set(task.id, task.material_version);
   noteState.materials = task.materials || [];
   noteState.files = task.files || [];
   if (syncFields) writeNoteInfo(task.info || {});
   const o = task.opts || {};
   if (syncFields) {
+    $('nApiKey').value = '';
+    $('nPermission').value = 'workspace-write';
+    $('nCourseFolder').value = $('nPaperFolder').value = '';
     $('nContent').checked = o.content_review !== false;
     $('nBudget').value = o.token_budget || '';
     $('nPdf').checked = o.export_pdf !== false;
@@ -1884,7 +2008,10 @@ async function noteUpload(role, fileList) {
   openRangeDialog(files);
 }
 
-async function noteUploadBatch(role, files) {
+function noteUploadBatch(role, files) {
+  return queueNote(() => performBatch(role, files));
+}
+async function performBatch(role, files) {
   const tid = await noteEnsureTask();
   if (!tid) return;
   const fd = new FormData();
@@ -2012,7 +2139,10 @@ async function startRangeUpload() {
   }
 }
 
-async function noteReadFolder(role, inputId) {
+function noteReadFolder(role, inputId) {
+  return queueNote(() => performFolder(role, inputId));
+}
+async function performFolder(role, inputId) {
   const path = $(inputId).value.trim();
   if (!path) {
     toast('请先填写文件夹路径');
@@ -2041,7 +2171,10 @@ async function noteReadFolder(role, inputId) {
   }
 }
 
-async function noteRemoveMat(path) {
+function noteRemoveMat(path) {
+  return queueNote(() => performRemove(path));
+}
+async function performRemove(path) {
   if (!noteState.taskId) return;
   try {
     const data = await api(`/api/task/${noteState.taskId}/materials/remove`, {
@@ -2074,6 +2207,7 @@ async function noteRun() {
       !confirm('完全访问会关闭所选驱动的命令沙箱和审批，模型可以执行任意本机命令。\n\n确定要使用完全访问吗？')) {
     return;
   }
+  const chapters = collectNoteChaptersForRun();
   const tid = await noteEnsureTask();
   if (!tid) return;
 
@@ -2124,7 +2258,7 @@ async function noteRun() {
         ...noteModels.modelSelection(),
         api_key: $('nDriver').value === 'dsh' ? $('nApiKey').value.trim() : '',
         extra: $('nExtra').value.trim(),
-        chapters: collectNoteChaptersForRun(),
+        chapters,
       }),
     });
     noteState.running = true;
@@ -2238,43 +2372,34 @@ function appendNoteLog(lines) {
   box.scrollTop = box.scrollHeight;
 }
 
-async function pollNoteLog() {
-  clearInterval(noteState.timer);
-  noteState.timer = setInterval(async () => {
-    try {
-      const data = await api(`/api/task/${noteState.taskId}/log?from=${noteState.logSeq}`);
-      if (data.lines.length) {
-        appendNoteLog(data.lines);
-        noteState.logSeq = data.total;
-      }
-      noteState.review = data.progress?.review || {};
-      noteState.files = data.files || [];
-      if (data.progress) setNoteProgress(data.progress);
-      setNoteUsage(data.usage);
-      if (data.state !== 'running') {
-        clearInterval(noteState.timer);
-        noteState.running = false;
-        if (data.state === 'done') {
-          resetNoteRunUI('done', '已完成');
-          showNoteResult(data.files || [], !data.progress || data.progress.complete);
-        } else if (data.state === 'paused') {
-          resetNoteRunUI('paused', '已暂停');
-          showNotePaused(data.pause_reason || '');
-        } else if (data.state === 'canceled') {
-          resetNoteRunUI('idle', '已中止');
-          if ((data.files || []).length) showNoteResult(data.files, false);
-        } else {
-          resetNoteRunUI('failed', '失败');
-          if ((data.files || []).length) showNoteResult(data.files, false);
-          $('nLogState').textContent = '失败，看日志最后几行';
-        }
-      }
-    } catch (e) {
-      clearInterval(noteState.timer);
-      noteState.running = false;
-      resetNoteRunUI('failed', '连接中断');
+function pollNoteLog() {
+  monitor(noteState, 'nLogState', 'log', async data => {
+    if (data.lines.length) {
+      appendNoteLog(data.lines);
+      noteState.logSeq = data.total;
     }
-  }, 1200);
+    noteState.review = data.progress?.review || {};
+    noteState.files = data.files || [];
+    if (data.progress) setNoteProgress(data.progress);
+    setNoteUsage(data.usage);
+    if (data.state !== 'running') {
+      noteState.running = false;
+      if (data.state === 'done') {
+        resetNoteRunUI('done', data.progress?.complete === false ? '部分完成' : '已完成');
+        showNoteResult(data.files || [], !data.progress || data.progress.complete);
+      } else if (data.state === 'paused') {
+        resetNoteRunUI('paused', '已暂停');
+        showNotePaused(data.pause_reason || '');
+      } else if (data.state === 'canceled') {
+        resetNoteRunUI('idle', '已中止');
+        if ((data.files || []).length) showNoteResult(data.files, false);
+      } else {
+        resetNoteRunUI('failed', '失败');
+        if ((data.files || []).length) showNoteResult(data.files, false);
+        $('nLogState').textContent = '失败，看日志最后几行';
+      }
+    }
+  });
 }
 
 function fmtNoteEta(p) {
@@ -2397,7 +2522,10 @@ function showNoteResult(files, complete = true) {
   const analysis = md.find((f) => (f.name || '').startsWith('00-'));
   const docx = all.find((f) => /\.docx$/i.test(f.name || ''));
   const pdf = all.find((f) => /\.pdf$/i.test(f.name || ''));
-  if (!complete) {
+  if (noteState.review?.pdf_requested && !noteState.review.pdf) {
+    $('nResultTitle').textContent = '⚠ 整合 PDF 未完成，已保留可用笔记';
+    $('nResultTitle').style.color = 'var(--amber)';
+  } else if (!complete) {
     $('nResultTitle').textContent = noteState.review?.status === 'canceled'
       ? '已中止复核，保留已生成的笔记'
       : `⚠ 运行结束，但笔记不完整：找到 ${md.length} 个 Markdown 文件`;
@@ -2479,7 +2607,7 @@ async function openNoteTarget(target) {
 }
 
 async function exportNote(format, recheck = false) {
-  if (!noteState.taskId || noteState.running) return;
+  if (!noteState.taskId || busyUI()) return;
   if (noteModels.loading) return toast('模型列表正在加载，请稍后重试');
   const driver = $('nDriver').value;
   const content = $('nContent').checked;
@@ -2551,8 +2679,8 @@ async function restoreNoteRun(task) {
     resetNoteRunUI('paused', '已暂停');
     showNotePaused(data.pause_reason || '');
   } else if (data.state === 'done' ||
-             (data.state === 'idle' && data.progress && data.progress.complete)) {
-    resetNoteRunUI('done', '已完成');
+             (data.state === 'idle' && (data.progress?.complete || data.files?.length || task.files?.length))) {
+    resetNoteRunUI('done', data.progress?.complete === false ? '部分完成' : '已完成');
     showNoteResult(data.files || task.files || [],
                    !data.progress || !!data.progress.complete);
   } else if (data.state === 'failed' || data.state === 'canceled') {
@@ -2565,6 +2693,9 @@ async function restoreNoteRun(task) {
 }
 
 function blankNoteTask() {
+  $('nApiKey').value = $('nCourseFolder').value = $('nPaperFolder').value = '';
+  $('nPermission').value = 'workspace-write';
+  $('nPauseBox').hidden = $('nCourseWarn').hidden = $('nPaperWarn').hidden = true;
   noteState.review = {};
   $('nBudget').value = '';
   $('nContent').checked = true;
@@ -2825,39 +2956,28 @@ async function startReplay() {
   } catch (e) { toast(e.message); }
 }
 
-async function pollReplay() {
-  clearInterval(rstate.timer);
-  rstate.timer = setInterval(async () => {
-    try {
-      const d = await api(`/api/task/${state.taskId}/replay/state?from=${rstate.logSeq}`);
-      if (d.lines && d.lines.length) {
-        appendReplayLog(d.lines);
-        rstate.logSeq = d.total;
-      }
-      setReplayProgress(d);
-      renderReplayArtifacts(d.artifacts || []);
-      if (d.state !== 'running') {
-        clearInterval(rstate.timer);
-        rstate.running = false;
-        $('btnReplay').disabled = false;
-        $('btnReplayStop').hidden = true;
-        $('rLogState').textContent =
-          d.state === 'done' ? '已完成' : d.state === 'canceled' ? '已停止' : '失败';
-        setState('idle', d.state === 'done' ? '已完成' : '未开始');
-        if (d.state === 'done') toast(`✅ 复现完成：${d.summary || ''}`, 4200);
-        else if (d.state === 'canceled') toast('复现已停止');
-        else toast(`复现未完成：${d.summary || '看日志最后几行'}`, 5200);
-        const full = await api(`/api/task/${state.taskId}`);
-        refreshMaterials(full.task);
-      }
-    } catch (e) {
-      clearInterval(rstate.timer);
+function pollReplay() {
+  monitor(rstate, 'rLogState', 'replay/state', async d => {
+    if (d.lines && d.lines.length) {
+      appendReplayLog(d.lines);
+      rstate.logSeq = d.total;
+    }
+    setReplayProgress(d);
+    renderReplayArtifacts(d.artifacts || []);
+    if (d.state !== 'running') {
       rstate.running = false;
       $('btnReplay').disabled = false;
       $('btnReplayStop').hidden = true;
-      toast(`复现状态获取失败：${e.message}`);
+      $('rLogState').textContent =
+        d.state === 'done' ? '已完成' : d.state === 'canceled' ? '已停止' : '失败';
+      setState('idle', d.state === 'done' ? '已完成' : '未开始');
+      if (d.state === 'done') toast(`✅ 复现完成：${d.summary || ''}`, 4200);
+      else if (d.state === 'canceled') toast('复现已停止');
+      else toast(`复现未完成：${d.summary || '看日志最后几行'}`, 5200);
+      const full = await api(`/api/task/${state.taskId}`);
+      refreshMaterials(full.task);
     }
-  }, 1000);
+  });
 }
 
 async function stopReplay() {
@@ -3067,9 +3187,18 @@ async function saveConfigPanel() {
 }
 
 /* ---------------- 历史任务 ---------------- */
-async function openHistory() {
+let historyPage = 0, historySeq = 0, historyTimer;
+async function openHistory(page = 0) {
+  const seq = ++historySeq;
   try {
-    const data = await api('/api/tasks');
+    const query = new URLSearchParams({search: $('historyQuery').value, kind: $('historyKind').value,
+      offset: String(page * 20), limit: '20'});
+    const data = await api('/api/tasks?' + query);
+    if (seq !== historySeq) return;
+    historyPage = page;
+    $('historyCount').textContent = '第 ' + (page+1) + ' / ' + Math.max(1, Math.ceil(data.total / 20)) + ' 页 · 共 ' + data.total + ' 条';
+    $('historyPrev').disabled = page === 0;
+    $('historyNext').disabled = (page+1) * 20 >= data.total;
     const body = $('modalBody');
     body.innerHTML = '';
     if (!data.tasks.length) body.textContent = '还没有历史任务';
@@ -3091,11 +3220,14 @@ async function openHistory() {
         await removeTask(t, row);
       };
       row.onclick = async () => {
-        if (state.running || noteState.running || importing) {
+        if (busyUI()) {
           toast('有任务正在运行，结束后再载入历史任务');
           return;
         }
+        switching = true;
+        try {
         if (!await materialSave && !confirm('材料顺序保存失败，仍要载入历史任务吗？')) return;
+        rememberDraft();
         const full = await api(`/api/task/${t.id}`);
         if (full.task.kind === 'notes' || full.task.kind === 'note') {
           switchMode('notes');
@@ -3109,10 +3241,12 @@ async function openHistory() {
         switchMode('report');
         writeInfo(full.task.info);
         state.taskId = null;
-        applyTask(full.task, true);
+        await applyTask(full.task, true);
         refreshPreview();
         $('modal').hidden = true;
         toast('已载入历史任务');
+        } catch (err) { toast('载入失败：' + err.message); }
+        finally { switching = false; }
       };
       body.appendChild(row);
     }
@@ -3122,12 +3256,14 @@ async function openHistory() {
 
 /* ---------------- 删除任务 ---------------- */
 async function removeTask(t, row) {
+  if (busyUI()) return toast('任务执行期间不能删除，请先结束当前操作');
   const label = (t.kind === 'notes' || t.kind === 'note')
     ? `${t.info.course || '未命名'} · 复习笔记`
     : `${t.info.course || '未命名'} · ${t.info.title || ''}`;
   if (!confirm(`删除任务「${label}」？\n连同它的整个文件夹（材料、课件、输出）一起删掉，不能恢复。`)) return;
   try {
     await api(`/api/task/${t.id}/delete`, { method: 'POST' });
+    reportDrafts.delete(t.id);
     row.remove();
     if (!document.querySelector('#modalBody .task-item')) {
       $('modalBody').innerHTML = '<div class="task-empty">还没有历史任务</div>';
@@ -3141,7 +3277,61 @@ async function removeTask(t, row) {
 }
 
 /* 当前任务被删掉后，把界面恢复成刚打开的样子 */
+function rememberDraft() {
+  if (state.taskId) reportDrafts.set(state.taskId, {paste: $('pasteText').value, extra: $('fExtra').value});
+}
+let newMode;
+function chooseNew(mode) {
+  if (busyUI()) return toast('请等待当前操作完成');
+  newMode = mode;
+  $('newTitle').textContent = mode === 'notes' ? '新建复习笔记' : '新建实验报告';
+  $('newIdentity').hidden = mode === 'notes';
+  $('newModal').hidden = false;
+}
+async function createBlank(reuse) {
+  if (busyUI() || !await materialSave) return toast('操作还未完成，或材料顺序尚未保存');
+  rememberDraft();
+  const note = newMode === 'notes', models = note ? noteModels : reportModels;
+  const driver = $(note ? 'nDriver' : 'fDriver').value;
+  const selected = models.modelSelection();
+  const key = $('fCourseKey').value;
+  const course = $(note ? 'nCourse' : 'fCourse').value;
+  const person = readInfo();
+  switchMode(newMode);
+  if (note) blankNoteTask(); else blankTask();
+  if (reuse === 'identity' && !note) {
+    const fields = ['name', 'cls', 'sid', 'teacher', 'school', 'school_font', 'school_color'];
+    writeInfo(Object.fromEntries(fields.map(k => [k,person[k]])));
+  }
+  if (reuse === 'course') {
+    $(note ? 'nCourse' : 'fCourse').value = course;
+    if (!note) $('fCourseKey').value = key;
+    $(note ? 'nDriver' : 'fDriver').value = driver;
+    models.updateDriverUI();
+    models.loadModels(selected);
+  }
+  $('newModal').hidden = true;
+  if (!note) refreshPreview();
+  window.scrollTo(0,0);
+}
 function blankTask() {
+  clearInterval(state.timer);
+  for (const [, id] of FIELDS) {
+    const el = $(id);
+    if (el.tagName === 'SELECT') el.selectedIndex = 0;
+    else el.value = el.type === 'color' ? '#C41E23' : '';
+  }
+  for (const id of ['fApiKey','fOutName','pasteText','fExtra','fBudget','folderPath','rExe','rArgs','rWindow']) $(id).value = '';
+  $('fCoverHistory').value = '';
+  $('fCourseKey').value = 'auto';
+  $('fPermission').value = 'workspace-write';
+  $('fPhotos').checked = false;
+  $('fPdf').checked = $('fReview').checked = $('fContent').checked = true;
+  $('pauseBox').hidden = $('matWarn').hidden = true;
+  state.lastFiles = [];
+  state.pasteAtRun = '';
+  state.coverKey = null;
+  fillDefaultSteps(true);
   $('fDriver').value = state.defaultDriver;
   reportModels.updateDriverUI();
   reportModels.loadModels();
@@ -3489,7 +3679,8 @@ $('nChapterAll').onclick = () => noteChapterSelectAll(true);
 $('nChapterNone').onclick = () => noteChapterSelectAll(false);
 $('nChapterCustom').addEventListener('input', () => {
   noteState.chaptersTouched = true;
-  noteState.chaptersExplicit = $('nChapterCustom').value.trim().length > 0;
+  noteState.chaptersExplicit = !!$('nChapterCustom').value.trim() ||
+    !!document.querySelector('#nChapterList input[data-chapter]:not(:checked)');
   setNoteChapterState();
 });
 
@@ -3504,7 +3695,7 @@ $('nReview').onchange = () => {
   if ($('nReview').checked) $('nPdf').checked = true;
   noteModels.updateModelHint();
 };
-$('nRun').onclick = noteRun;
+$('nRun').onclick = () => launchOnce(noteRun);
 $('nPause').onclick = notePause;
 $('nResume').onclick = noteResume;
 $('nEndPaused').onclick = noteEndPaused;
@@ -3517,11 +3708,12 @@ $('nCancel').onclick = async () => {
 };
 $('nOpenWork').onclick = () => openNoteTarget('dir');
 
+$('fPhotos').onchange = () => reportModels.updateModelHint();
 $('fReview').onchange = () => {
   if ($('fReview').checked) $('fPdf').checked = true;
   reportModels.updateModelHint();
 };
-$('btnRun').onclick = runTask;
+$('btnRun').onclick = () => launchOnce(runTask);
 $('fPdf').onchange = () => {
   if (!$('fPdf').checked) $('fReview').checked = false;
   reportModels.updateModelHint();
@@ -3538,7 +3730,36 @@ $('btnCancel').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-$('btnHistory').onclick = openHistory;
+for (const note of [false, true]) {
+  const el = $(note ? 'notesSummary' : 'reportSummary').parentElement;
+  el.ontoggle = () => { if (el.open) summarizeInputs(note); };
+}
+let summaryDelay;
+for (const el of ['fCourse', 'fTitle', 'fCourseKey', 'matList', 'pasteText', 'nCourse']) {
+  $(el).addEventListener('input', () => {
+    clearTimeout(summaryDelay);
+    const note = el === 'nCourse';
+    if ($(note ? 'notesSummary' : 'reportSummary').parentElement.open)
+      summaryDelay = setTimeout(() => summarizeInputs(note), 200);
+  });
+}
+$('btnNewReport').onclick = () => chooseNew('report');
+$('btnNewNotes').onclick = () => chooseNew('notes');
+$('newBlank').onclick = () => createBlank('blank');
+$('newIdentity').onclick = () => createBlank('identity');
+$('newCourse').onclick = () => createBlank('course');
+$('newCancel').onclick = () => $('newModal').hidden = true;
+$('btnHistory').onclick = () => {
+  $('historyKind').value = $('historyQuery').value = '';
+  openHistory();
+};
+$('historyQuery').oninput = () => {
+  clearTimeout(historyTimer);
+  historyTimer = setTimeout(() => openHistory(), 180);
+};
+$('historyKind').onchange = () => openHistory();
+$('historyPrev').onclick = () => openHistory(historyPage - 1);
+$('historyNext').onclick = () => openHistory(historyPage + 1);
 $('modalClose').onclick = () => ($('modal').hidden = true);
 $('modal').onclick = (e) => { if (e.target.id === 'modal') $('modal').hidden = true; };
 
@@ -3551,7 +3772,7 @@ $('configModal').onclick = (e) => {
 };
 
 $('rangeClose').onclick = closeRangeDialog;
-$('rangeStart').onclick = startRangeUpload;
+$('rangeStart').onclick = () => { if (!rangeState.busy) queueNote(startRangeUpload); };
 $('rangeClearAll').onclick = () => {
   document.querySelectorAll('#rangeList input:not(:disabled)')
     .forEach((el) => { el.value = ''; });
@@ -3566,6 +3787,7 @@ $('btnOpenWork').onclick = () => {
 };
 
 $('btnQuit').onclick = async () => {
+  if (starting || switching || noteWrites) return toast('请等待任务提交或上传完成');
   const busy = state.running || rstate.running || noteState.running;
   if (busy && !confirm('还有任务在运行，确定退出吗？')) return;
   if (importing) return toast('材料正在导入，请稍候');
@@ -3587,12 +3809,18 @@ $('btnQuit').onclick = async () => {
 };
 
 document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') runTask();
-  if (e.key === 'Escape') $('modal').hidden = true;
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (e.repeat || e.isComposing || busyUI() || document.querySelector('.modal:not([hidden])')) return;
+    const button = $(state.mode === 'notes' ? 'nRun' : 'btnRun');
+    if (button.disabled || !button.getClientRects().length || button.closest('.disabled')) return;
+    e.preventDefault();
+    button.click();
+  }
+  if (e.key === 'Escape') $('newModal').hidden = $('modal').hidden = true;
 });
 
 window.addEventListener('beforeunload', (e) => {
-  if (state.running || rstate.running || importing) { e.preventDefault(); e.returnValue = ''; }
+  if (busyUI()) { e.preventDefault(); e.returnValue = ''; }
 });
 
 boot();

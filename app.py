@@ -2193,7 +2193,7 @@ class Task:
         self.material_groups = None  # 未分组的历史报告保持原始顺序
         self.materials = []          # [{name, path(rel), kind, size, text, note, pages, images, role}]
         self.template = None         # 教师提供的实验报告模板（可选）
-        self.start_lock = threading.Lock()
+        self.start_lock = threading.RLock()
         self.review = {}
         self.last_usage = {}         # 上一次运行的 token 统计（历史任务用）
         self.paused = None           # 暂停中的 DSH 会话（可继续）
@@ -2240,7 +2240,7 @@ class Task:
     @property
     def note_dir(self) -> Path:
         """复习笔记交付目录（skill 默认的 复习笔记/ 结构）。"""
-        return self.out_dir / "复习笔记"
+        return getattr(self, "pending_notes", None) or self.out_dir / "复习笔记"
 
     @property
     def work_dir(self) -> Path:
@@ -2276,6 +2276,7 @@ class Task:
             "material_groups": self.material_groups,
             "template": self.template,
             "review": self.review,
+            "pending_notes": self.pending_notes.name if getattr(self, "pending_notes", None) and self.paused else "",
             "last_usage": self.last_usage,
             "paused": self.paused,
             "replay_info": self.replay_info,
@@ -2316,6 +2317,8 @@ class Task:
         t.replay_info = data.get("replay_info") or {}
         t.cover_template = data.get("cover_template") or ""
         t.cover_map = data.get("cover_map") or {}
+        if t.is_note and t.paused and re.fullmatch(r'notes-[a-f0-9]{32}', data.get('pending_notes') or ''):
+            t.pending_notes = t.work_dir / data['pending_notes']
         if isinstance(t.paused, dict):
             u = dict(t.run.usage)
             src = t.paused.get("usage") or {}
@@ -2387,13 +2390,15 @@ class Task:
             except (TypeError, ValueError):
                 elapsed = 0.0
 
-        if self.review.get('file'):
+        if self.review.get('file') and st != "running":
             selected = out / Path(self.review['file']).name
             docx = selected.is_file()
             pdf = bool(self.review.get('pdf') and selected.with_suffix('.pdf').is_file())
         export_pdf = bool((self.opts or {}).get("export_pdf", True))
         complete = False
-        if st == "idle" and (docx or pdf):
+        if st in ('done', 'idle') and docx and self.review.get('pdf_requested') and not pdf:
+            pct, stage = 98, 'Word 已生成，PDF 未完成'
+        elif st == "idle" and (docx or pdf):
             # 服务重启后加载的历史任务：输出目录里已有报告，说明上次已经完成
             complete = True
             pct, stage = 100, "报告已完成"
@@ -2481,7 +2486,7 @@ class Task:
             pdf_state = "skipped"
         elif docx and st == "running":
             pdf_state = "active"
-        elif st == "done" and docx and not pdf:
+        elif st in ('idle', 'done') and docx and not pdf:
             pdf_state = "failed"
         else:
             pdf_state = state_of(False)
@@ -2537,7 +2542,10 @@ class Task:
                 elapsed = 0.0
 
         complete = False
-        if st == "idle" and deliverable:
+        incomplete_export = self.review.get('pdf_requested') and not self.review.get('pdf')
+        if st not in ('running', 'paused', 'canceled') and deliverable and incomplete_export:
+            pct, stage = 98, '笔记已生成，PDF 导出未完成'
+        elif st == "idle" and deliverable:
             # 服务重启后加载的历史任务：输出目录里已有完整笔记，说明上次已经完成
             complete = True
             pct, stage = 100, "复习笔记已完成"
@@ -2647,6 +2655,10 @@ class Task:
                 return resources.snapshot(self.run.usage)
         return self.last_usage or self.run.usage
 
+    def material_version(self):
+        payload = [self.material_groups, ordered_materials(self), self.template, self.info, self.cover_map, self.cover_template]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
     def public(self):
         materials = ordered_materials(self)
         if self.is_note:
@@ -2660,6 +2672,8 @@ class Task:
                                       "path": f.relative_to(self.path).as_posix(),
                                       "size": human_size(f.stat().st_size),
                                       "mtime": f.stat().st_mtime})
+        if self.is_note and self.review.get('markdown_only'):
+            files = [f for f in files if Path(f['name']).suffix.lower() not in ('.pdf', '.docx')]
         if self.review.get('file'):
             primary = Path(self.review['file'])
             files = [item for item in files if not item['name'].lower().endswith(('.docx', '.pdf'))
@@ -2675,6 +2689,7 @@ class Task:
                       and not self.is_note else None),
             "cover_template": self.cover_template or None,
             "materials": materials,
+            "material_version": self.material_version(),
             "material_groups": self.material_groups,
             "template": self.template,
             "has_log": (self.path / "运行记录.log").is_file(),
@@ -2704,10 +2719,13 @@ def new_task(info: dict, kind: str = "report") -> Task:
     stamp = "t" + datetime.now().strftime("%y%m%d-%H%M%S")
     base = TASKS / stamp
     path, n = base, 1
-    while path.exists():
-        n += 1
-        path = TASKS / f"{stamp}-{n}"
-    path.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            path.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            n += 1
+            path = TASKS / f"{stamp}-{n}"
     tid = path.name
     t = Task(tid, path, dict(info), kind=kind)
     if not t.is_note:
@@ -2729,8 +2747,7 @@ def get_task(tid: str) -> Task | None:
         t = Task.load(p)
         if t:
             with INDEX_LOCK:
-                TASK_INDEX[tid] = t
-            return t
+                return TASK_INDEX.setdefault(tid, t)
     return None
 
 
@@ -2975,10 +2992,42 @@ def dxf_summary(path: Path, max_chars: int = 60000) -> str:
     return "\n".join(out)
 
 
+class MaterialRangeError(ValueError):
+    pass
+
+
+def fix_shared_extractions(t):
+    """Upgrade old shared text paths only on use, never when browsing history."""
+    from collections import Counter
+    counts = Counter(m.get('text', '').casefold() for m in t.materials if m.get('text'))
+    repaired = []
+    for m in t.materials:
+        if not m.get('text') or counts[m['text'].casefold()] < 2:
+            continue
+        src = (t.path / m['path']).resolve()
+        if not src.is_relative_to(t.mat_dir.resolve()) or not src.is_file():
+            raise ValueError(f"同名材料缺少原件，请重新导入 {src.name}")
+        item = dict(m, text='', images=[])
+        _analyze_entry(t, src, item, [], src.parent, m.get('range', ''))
+        if not item.get('text'):
+            raise ValueError(f"无法分离同名材料，请重新导入 {src.name}")
+        if src.suffix.lower() in TEXT_EXT and m.get('images'):
+            item['images'] = m['images']
+        repaired.append((m, item))
+    if repaired:
+        for m, item in repaired:
+            m.update(item)
+        t.save(strict=True)
+        write_manifest(t)
+
+
 def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Path,
                    extract_range: str = ""):
     """对一个已在任务目录里的文件做内容抽取（不复制）。"""
     ext = dst.suffix.lower()
+    identity = hashlib.sha256(entry["path"].encode('utf8')).hexdigest()[:16]
+    entry["material_id"] = identity
+    text_target = t.txt_dir / f"{dst.stem[:36]}-{identity}.txt"
     if ext in IMG_EXT:
         from PIL import Image
         with Image.open(dst) as im:
@@ -3006,7 +3055,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
                 entry["note"] = f"{ENG_TO_TEXT[ext]} 文件，{len(text)} 字{extra}"
             else:
                 entry["note"] = f"{len(text)} 字{extra}"
-        txt = t.txt_dir / f"{dst.stem}.txt"
+        txt = text_target
         txt.write_text(text, "utf-8")
         entry["text"] = txt.relative_to(t.path).as_posix()
 
@@ -3031,7 +3080,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
                              f"（{len(used)} 页，{len(text)} 字）")
         else:
             entry["note"] = f"{pages} 页，已抽取 {len(text)} 字"
-        txt = t.txt_dir / f"{dst.stem}.txt"
+        txt = text_target
         txt.write_text(text, "utf-8")
         entry["text"] = txt.relative_to(t.path).as_posix()
 
@@ -3052,7 +3101,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
         if len(re.sub(r"\s", "", text)) < 30 * max(1, len(used) or 1):
             entry["note"] += "；文字很少（可能是图片型课件）"
             warn.append(f"{dst.name}：PPT 文字很少，可能是图片型课件")
-        txt = t.txt_dir / f"{dst.stem}.txt"
+        txt = text_target
         txt.write_text(text, "utf-8")
         entry["text"] = txt.relative_to(t.path).as_posix()
 
@@ -3080,7 +3129,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
                                      f"已抽取第 {format_page_ranges(used)} 张，{len(text)} 字")
                 else:
                     entry["note"] = f"已转换为 pptx：{slides} 张幻灯片，{len(text)} 字"
-                txt = t.txt_dir / f"{dst.stem}.txt"
+                txt = text_target
                 txt.write_text(text, "utf-8")
                 entry["text"] = txt.relative_to(t.path).as_posix()
         except Exception:
@@ -3100,7 +3149,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
             text, imgs = extract_docx(real, t)
             entry["images"] = imgs
             entry["note"] = f"{len(text)} 字" + (f"，内嵌图片 {len(imgs)} 张" if imgs else "")
-            txt = t.txt_dir / f"{dst.stem}.txt"
+            txt = text_target
             txt.write_text(text, "utf-8")
             entry["text"] = txt.relative_to(t.path).as_posix()
 
@@ -3142,6 +3191,8 @@ def _ingest_loose_file(t: Task, f: Path, warn: list, depth: int = 0,
             entry["note"] = f"嵌套压缩包，已解出 {len(subs)} 个文件"
         else:
             _analyze_entry(t, f, entry, warn, f.parent, extract_range=extract_range)
+    except MaterialRangeError:
+        raise
     except Exception as e:
         entry["note"] = f"解析失败：{e}"
         warn.append(f"{f.name}：解析失败（{e}）")
@@ -3192,6 +3243,9 @@ def ingest_file(t: Task, src: Path, warn: list, display_name: str | None = None,
             entry["note"] = f"压缩包，已解出 {len(subs)} 个文件（存于 材料/解包/{unpack.name}/）"
         else:
             _analyze_entry(t, dst, entry, warn, src.parent, extract_range=extract_range)
+    except MaterialRangeError:
+        dst.unlink(missing_ok=True)
+        raise
     except Exception as e:
         entry["note"] = f"解析失败：{e}"
         warn.append(f"{dst.name}：解析失败（{e}）")
@@ -3334,29 +3388,27 @@ def parse_page_range(spec: str, total: int) -> tuple[list, str]:
     """解析 1-20,35,40-45 这类页码/幻灯片范围；返回 1 基序号列表和警告。"""
     spec = str(spec or "").strip()
     if total <= 0:
+        if spec:
+            raise MaterialRangeError("文件没有可选页，请检查原件")
         return [], ""
     if not spec:
         return list(range(1, total + 1)), ""
+    spec = re.sub(r'(?<=\d)\s*[-~—–至]\s*(?=\d)', '-', spec)
     pages, bad = set(), []
     for part in re.split(r"[,，;；\s]+", spec):
         if not part:
             continue
-        m = re.fullmatch(r"(\d+)\s*[-~—–]\s*(\d+)", part)
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            if a > b:
-                a, b = b, a
-            pages.update(range(max(1, a), min(total, b) + 1))
-        elif part.isdigit():
-            n = int(part)
-            if 1 <= n <= total:
-                pages.add(n)
-        else:
+        match = re.fullmatch(r"(\d{1,8})(?:-(\d{1,8}))?", part)
+        if not match:
             bad.append(part)
-    if not pages:
-        return (list(range(1, total + 1)),
-                f"范围“{spec}”没有有效页码，已按全部 {total} 页/张抽取")
-    msg = f"忽略了无法识别的范围片段：{'、'.join(bad[:5])}" if bad else ""
+            continue
+        a, b = sorted((int(match[1]), int(match[2] or match[1])))
+        if a < 1 or b > total:
+            bad.append(part)
+        pages.update(range(max(1, a), min(total, b) + 1))
+    if not pages or bad:
+        raise MaterialRangeError(f"页码范围 {spec!r} 无效或超出 1–{total}，请修正。只有留空才读取全部。")
+    msg = ""
     return sorted(pages), msg
 
 
@@ -3419,7 +3471,7 @@ def extract_docx(path: Path, t: Task):
             if "image" in rel.reltype:
                 part = rel.target_part
                 ext = Path(part.partname).suffix or ".png"
-                tmp = t.mat_dir / f"__tmp{ext}"
+                tmp = t.mat_dir / f"__tmp_{uuid.uuid4().hex}{ext}"
                 tmp.write_bytes(part.blob)
                 imgs.append(_copy_image(tmp, t, safe_name(path.stem, "docx", 20)))
                 tmp.unlink(missing_ok=True)
@@ -3469,7 +3521,7 @@ def extract_pptx(path: Path, t: Task, slide_range: str = ""):
         media.sort(key=lambda i: i.filename)
         for n, info in enumerate(media[:60], 1):
             ext = Path(info.filename).suffix.lower()
-            dst = t.img_dir / f"pptx_{safe_name(path.stem, '课件', 30)}_{n}{ext}"
+            dst = t.img_dir / f"pptx_{hashlib.sha256(str(path).encode()).hexdigest()[:16]}_{n}{ext}"
             try:
                 dst.write_bytes(z.read(info))
                 size = mode = ""
@@ -3816,6 +3868,7 @@ def out_docx(t: Task, opts: dict) -> Path:
 
 def build_prompt(t: Task, opts: dict) -> str:
     course = workflow.choose(COURSES, match_course, t, opts)
+    t.selected_course = course.get("key", "default")
     prompt = workflow.prompt(t, opts, CONFIG, driver_for(opts), course, out_docx(t, opts), _write_docx_template_outline)
     return prompt + '\n' + scan_manifest(t)
 
@@ -4242,7 +4295,7 @@ def note_export_sources(t: Task) -> list:
     return sorted(files, key=key)
 
 
-def build_note_docx(t: Task, sources: list) -> Path:
+def build_note_docx(t: Task, sources: list, destination=None) -> Path:
     from docx import Document
     from docx.shared import Pt, Cm, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -4327,7 +4380,7 @@ def build_note_docx(t: Task, sources: list) -> Path:
             for cell in first.xpath('./w:tr[1]/w:tc/w:p[1]'):
                 Paragraph(cell, doc).paragraph_format.page_break_before = True
 
-    out = t.out_dir / "复习笔记整合版.docx"
+    out = destination or t.out_dir / "复习笔记整合版.docx"
     temporary = t.work_dir / f'{uuid.uuid4().hex}.docx'
     try:
         doc.save(str(temporary))
@@ -4769,17 +4822,38 @@ def scan_manifest(t):
             continue
         try:
             version = pdf_review.file_version(src)
-            if version not in rendered:
-                rendered[version] = pdf_review.render(src, t.work_dir / ('scan-' + uuid.uuid4().hex[:8]))
-            pages = rendered[version]
-            for number in entry['scan_pages']:
-                page = pages[number - 1].relative_to(t.path).as_posix()
-                digest = pdf_review.file_version(pages[number - 1])
+            pages = rendered.setdefault(version, {})
+            cache = t.work_dir / ('scan-v2-1440-' + version.hex())
+            cache.mkdir(exist_ok=True)
+            numbers = sorted(set(entry['scan_pages']))
+            for number in numbers:
+                path = cache / f'page-{number:04}.png'
+                if path.is_file():
+                    try:
+                        from PIL import Image
+                        with Image.open(path) as im:
+                            im.verify()
+                        pages[number] = path
+                    except (OSError, ValueError, SyntaxError):
+                        pass
+            missing = [n for n in numbers if n not in pages]
+            if missing:
+                import tempfile
+                with tempfile.TemporaryDirectory(dir=t.work_dir) as tmp:
+                    batch = Path(tmp) / 'batch'
+                    images = pdf_review.render(src, batch, numbers=missing)
+                    for n, image in zip(missing, images):
+                        path = cache / f'page-{n:04}.png'
+                        shutil.copyfile(image, path)
+                        pages[n] = path
+            for number in numbers:
+                page = pages[number].relative_to(t.path).as_posix()
+                digest = pdf_review.file_version(pages[number])
                 if digest in fingerprints:
                     continue
                 fingerprints.add(digest)
                 t.scan_images.append(page)
-                if entry is not t.template:
+                if entry is not t.template and not entry.get('format_only'):
                     t.review_scans.append((src.name, number, page))
                 lines.append(f'{src.name} 第 {number} 页：{page}')
         except Exception as exc:
@@ -4822,10 +4896,83 @@ def normalize_reviews(opts, notes=False, previous=None):
     if model or effort:
         model, effort = drivers.selection(driver_for(opts), dict(model=model, effort=effort), dsh_home())
     settings = dict(content_review=content, review_model=model, review_effort=effort)
+    if 'image_review' in opts or 'image_review' in previous:
+        settings['image_review'] = bool(opts.get('image_review', previous.get('image_review'))) and not notes
     if 'token_budget' in opts or 'token_budget' in previous:
         settings['token_budget'] = resources.budget(opts.get('token_budget', previous.get('token_budget')))
     opts.update(settings)
     return settings
+
+
+def validate_delivery(t):
+    """Check the existing acceptance record on open, never rewrite a historical task."""
+    record = t.review
+    if not record.get('file') or record.get("previous_available") or t.run.state == 'running':
+        return
+    doc = t.out_dir / Path(record['file']).name
+    pdf = doc.with_suffix('.pdf')
+    reason = ''
+    try:
+        if not doc.is_file() or not record.get('docx_hash') or record['docx_hash'] != pdf_review.file_version(doc).hex():
+            reason = 'Word 已变更、缺失或没有版本记录'
+        elif t.is_note and record.get('sources') and record['sources'] != note_source_version(t, note_export_sources(t)):
+            reason = '笔记来源已变更'
+        elif record.get('inputs') and record['inputs'] != input_version(t):
+            reason = '原始材料或封面已变更'
+        elif record.get('pdf') and (not pdf.is_file() or record.get('pdf_hash') != pdf_review.file_version(pdf).hex()):
+            reason = 'PDF 已变更、缺失或没有版本记录'
+    except OSError:
+        reason = '文件正在使用，无法核实当前版本'
+    if reason:
+        t.review = dict(record, status='unverified', message=reason + '，原验收结果已失效，请重新核对',
+                        initial={}, recheck={}, pdf=bool(record.get('pdf') and pdf.is_file()))
+        if not reason.startswith('PDF'):
+            t.review['content'] = dict(status='unverified', message=reason)
+            t.review.pop('figures', None)
+            t.review.pop('photos', None)
+
+
+def input_version(t):
+    digest = hashlib.sha256(t.material_version().encode())
+    digest.update(json.dumps([t.opts.get(k, '') for k in ('course_key','extra','paste_text','chapters')], sort_keys=True).encode())
+    if not t.is_note and t.cover_path.is_file():
+        digest.update(pdf_review.file_version(t.cover_path))
+    for entry in [*t.materials, t.template or {}]:
+        for item in [entry, *entry.get('images', [])]:
+            for key in ('path', 'text'):
+                if item.get(key):
+                    path = (t.path / item[key]).resolve()
+                    if path.is_relative_to(t.path.resolve()) and path.is_file():
+                        digest.update(pdf_review.file_version(path))
+    return digest.hexdigest()
+
+
+def publish_note_files(t, staged, final, record, previous):
+    """Commit a complete pair, or retain a previous pair and offer the partial copy."""
+    if not staged.is_file() or t.run.cancel_requested:
+        return
+    if record.get('pdf_requested') and not record.get('pdf') and final.exists():
+        record['partial_path'] = staged.relative_to(t.path).as_posix()
+        record['message'] += '。旧整合版已保留，新 Word 暂存于 ' + record['partial_path']
+        return
+    pairs = [(staged, final)]
+    if record.get('pdf'):
+        pairs.append((staged.with_suffix('.pdf'), final.with_suffix('.pdf')))
+    rollback = {}
+    try:
+        for src, dst in pairs:
+            backup = staged.parent / ('previous' + dst.suffix)
+            if dst.exists():
+                shutil.copy2(dst, backup)
+            src.replace(dst)
+            rollback[dst] = backup
+    except OSError:
+        for dst, backup in reversed(list(rollback.items())):
+            if backup.exists():
+                backup.replace(dst)
+            else:
+                dst.unlink(missing_ok=True)
+        raise
 
 
 def finish_report(t, target, opts, env):
@@ -4837,6 +4984,8 @@ def finish_report(t, target, opts, env):
     if opts.get('review_model'):
         report.update(model=opts['review_model'], effort=opts.get('review_effort', ''))
 
+    final = target
+    report['pdf_requested'] = bool(opts.get('export_pdf', True))
     run.phase = '内容复核'
     run.usage.setdefault('budget', opts.get('token_budget', 0))
 
@@ -4879,11 +5028,16 @@ def finish_report(t, target, opts, env):
             version = note_source_version(t, sources)
             reuse = (previous.get('sources') == version and target.is_file()
                      and previous.get('docx_hash') == pdf_review.file_version(target).hex())
-            if not reuse:
-                build_note_docx(t, sources)
-            elif not opts.get('export_pdf') and not opts.get('content_review'):
+            if reuse and not opts.get('export_pdf') and not opts.get('content_review'):
                 report = t.review = previous.copy()
                 return
+            stage_dir = t.work_dir / ('delivery-' + uuid.uuid4().hex)
+            stage_dir.mkdir()
+            target = stage_dir / final.name
+            if reuse:
+                shutil.copy2(final, target)
+            else:
+                build_note_docx(t, sources, target)
             report.update(sources=version, docx_hash=pdf_review.file_version(target).hex())
             if reuse and not opts.get('content_review') and previous.get('content'):
                 report['content'] = previous['content']
@@ -4913,6 +5067,21 @@ def finish_report(t, target, opts, env):
                 if note_source_version(t, note_export_sources(t)) != version:
                     content.update(status='unverified', message='复核期间笔记源文件已更新，请重新整合')
                     raise ValueError(content['message'])
+        if not t.is_note and opts.get('image_review'):
+            audit = report['photos'] = {}
+            run.phase = '图片独立复核'
+            try:
+                if report['model']:
+                    models, _ = drivers.catalog(report['driver'], dsh_home())
+                    if any(m['id'] == report['model'] and m.get('images') is False for m in models):
+                        raise ValueError('复核模型不支持图片输入')
+                content_review.review_photos(t, target, ask, stage,
+                    lambda msg: redact_text(msg, run.redact), audit)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                audit.update(status='unverified', message=redact_text(f'图片未完成核对：{exc}', run.redact))
+            run.add('app', audit['message'])
         if not opts.get('export_pdf', True):
             report['message'] = '未启用 PDF 导出，已跳过逐页复核'
             return
@@ -4921,6 +5090,8 @@ def finish_report(t, target, opts, env):
         if not result.get('ok'):
             raise RuntimeError('PDF 导出失败，已保留 DOCX。' + str(result.get('error', '')))
         report.update(pdf=True, message='已导出 PDF，未启用逐页复核')
+        if not t.is_note:
+            report['cover_pages'] = result.get('cover_pages', 0)
         if opts.get('review_pdf', True):
             if report['model']:
                 models, _ = drivers.catalog(report['driver'], dsh_home())
@@ -4942,11 +5113,31 @@ def finish_report(t, target, opts, env):
                 report[key] = {k: redact_text(v, run.redact) for k, v in report[key].items()}
         report['message'] = redact_text(report['message'], run.redact)
         run.add('app', report['message'])
-        save_review(t, target)
+        if t.is_note and target != final:
+            try:
+                publish_note_files(t, target, final, report, previous)
+            except OSError as exc:
+                report.update(status='unverified', pdf=False, message=f'整合版被占用，已保留原文件。{exc}')
+                report.pop('docx_hash', None)
+            if run.cancel_requested or report.get('partial_path') or not report.get('docx_hash'):
+                report.pop('docx_hash', None)
+                report.pop('content', None)
+                report['pdf'] = False
+                if previous.get('file') and final.exists():
+                    report['previous_available'] = True
+        save_review(t, final)
 
 
 def save_review(t, target):
     report = t.review
+    try:
+        report['inputs'] = input_version(t)
+        if report.get('pdf') and target.with_suffix('.pdf').is_file():
+            report['pdf_hash'] = pdf_review.file_version(target.with_suffix('.pdf')).hex()
+        if target.is_file() and not report.get('previous_available'):
+            report['docx_hash'] = pdf_review.file_version(target).hex()
+    except OSError:
+        report.update(status='unverified', message='文件版本无法确认，请重新核对')
     if report.get('content'):
         try:
             report['docx_hash'] = pdf_review.file_version(target).hex()
@@ -4967,11 +5158,12 @@ def save_review(t, target):
 
 
 def record_manual_pdf(t, src):
-    previous = t.review
     report = dict(file=src.name, pdf=True, status='unverified', message='手动导出，未逐页复核')
+    validate_delivery(t)
+    previous = t.review
     if previous.get('content'):
         if previous.get('docx_hash') == pdf_review.file_version(src).hex():
-            for key in ('content', 'driver', 'model', 'effort'):
+            for key in ('content', 'driver', 'model', 'effort', 'photos'):
                 if key in previous:
                     report[key] = previous[key]
         else:
@@ -4988,6 +5180,7 @@ def export_notes(t, fmt, body):
             return dict(ok=False, error='请先结束当前笔记任务')
         if not note_export_sources(t):
             return dict(ok=False, error='还没有可导出的笔记内容')
+        validate_delivery(t)
         opts = dict(t.opts, export_pdf=fmt == 'pdf', review_pdf=fmt == 'pdf' and bool(body.get('review_pdf')),
                     content_review=bool(body.get('content_review')), _manual=True)
         if opts['review_pdf'] or opts['content_review']:
@@ -5029,7 +5222,8 @@ def export_notes(t, fmt, body):
             run.finished = datetime.now().isoformat(timespec='seconds')
             t.last_usage = dict(run.usage)
             t.save()
-            run.state = 'canceled' if run.cancel_requested else 'done'
+            failed = not t.review.get('docx_hash') or (fmt == 'pdf' and not t.review.get('pdf'))
+            run.state = 'canceled' if run.cancel_requested else ('failed' if failed else 'done')
             return dict(t.review)
 
     if body.get('background'):
@@ -5044,19 +5238,44 @@ def export_notes(t, fmt, body):
     return result
 
 
+def commit_chapters(t):
+    stage = getattr(t, 'pending_notes', None)
+    if not stage:
+        return
+    final = t.out_dir / '复习笔记'
+    old = t.work_dir / ('chapters-' + uuid.uuid4().hex)
+    if final.exists():
+        final.replace(old)
+    try:
+        stage.replace(final)
+    except OSError:
+        if old.exists():
+            old.replace(final)
+        raise
+    t.pending_notes = None
+
+
 def start_run(t: Task, opts: dict, resume: bool = False) -> dict:
     with t.start_lock:
         if t.run.state == "running":
             return {"ok": False, "error": "任务已在运行中"}
         try:
-            return _start_run(t, opts, resume)
+            if t.is_note and not resume:
+                t.pending_notes = t.work_dir / ('notes-' + uuid.uuid4().hex)
+            result = _start_run(t, opts, resume)
+            if not result.get('ok') and not resume:
+                t.pending_notes = None
+            return result
         except (ValueError, OSError) as exc:
+            if not resume:
+                t.pending_notes = None
             t.run.state = 'failed'
             return {'ok': False, 'error': str(exc)}
 
 
 def _start_run(t, opts, resume):
     opts['token_budget'] = resources.budget(opts.get('token_budget', t.opts.get('token_budget', 0)))
+    fix_shared_extractions(t)
     # Refresh the deterministic material map for old tasks as well as new ones.
     # It is intentionally created before any driver prompt is assembled.
     if not t.is_note:
@@ -5103,6 +5322,8 @@ def _start_run(t, opts, resume):
         else:
             prompt = build_prompt(t, opts)
         prompt_path = t.path / "任务说明.md"
+    if resume and not t.is_note:
+        t.selected_course = workflow.choose(COURSES, match_course, t, opts).get('key', 'default')
     if t.is_note or resume:
         scans = scan_manifest(t)
         if scans:
@@ -5111,6 +5332,7 @@ def _start_run(t, opts, resume):
         prompt += '\n请在制作说明中列出所选章节与来源页、真题统计依据或估算方法，逐项核对公式条件、单位、例题答案及附录。无试卷时星级仅表示估算的复习优先级，图例使用“重点掌握、优先、常规、了解、选读”，不得写成必考或历史考频。不要在正文保留待填提示。'
     if t.is_note and not resume:
         prompt += workflow.note_delivery_prompt(t, driver)
+        prompt += f'\n本轮分章输出必须写入指定暂存目录 {t.note_dir}，交付后由宿主迁入输出目录。'
     elif not t.is_note and resume:
         prompt += workflow.HOST_REPORT
     if not t.is_note:
@@ -5123,14 +5345,6 @@ def _start_run(t, opts, resume):
             prompt += '允许按用户要求运行 MATLAB 等实验计算程序，结果如实记录，宿主负责报告排版。'
     prompt_path.write_text(prompt, "utf-8")
     t.work_dir.mkdir(parents=True, exist_ok=True)
-    if t.is_note:
-        # 这次会重新生成笔记；旧的整合版先删掉，避免结果区出现过期文件
-        for name in ("复习笔记整合版.docx", "复习笔记整合版.pdf"):
-            try:
-                (t.out_dir / name).unlink(missing_ok=True)
-            except OSError:
-                pass
-
     if not t.is_note and not t.cover_path.exists():
         build_cover(t)
 
@@ -5138,7 +5352,7 @@ def _start_run(t, opts, resume):
         previous = {} if resume else note_versions(t)
     else:
         previous = report_files(t)
-    t.review = {}
+    # Keep the last committed result until this generation actually has output.
     t.run = RunState()
     if resume:
         t.run.session_id = resume_session
@@ -5259,7 +5473,7 @@ def _start_run(t, opts, resume):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def wait():
+    def run_to_completion():
         timeout_default = CONFIG.get("note_timeout") if t.is_note else CONFIG["timeout"]
         timeout = int(opts.get("timeout") or timeout_default or 3600)
         try:
@@ -5364,8 +5578,13 @@ def _start_run(t, opts, resume):
         want_name = clean_outname((opts or {}).get("outname") or "")
         if code == 0 and has_output:
             if t.is_note:
+                if t.run.cancel_requested:
+                    raise InterruptedError("已中止，保留上次结果")
+                commit_chapters(t)
                 if opts.get('export_pdf', True) or opts.get('content_review'):
                     finish_report(t, t.out_dir / '复习笔记整合版.docx', opts, env)
+                else:
+                    t.review = dict(markdown_only=True, status='skipped', message='本次仅生成 Markdown，历史整合版未更新')
                 files = t.note_files()
                 t.run.add("app", f"✅ 复习笔记已生成：{t.note_dir}"
                                  f"（{len(files)} 个文件）")
@@ -5408,8 +5627,19 @@ def _start_run(t, opts, resume):
         t.save()
         schedule_session_cleanup()
 
+    def wait():
+        try:
+            run_to_completion()
+        except Exception as exc:
+            t.run.state = 'canceled' if t.run.cancel_requested else 'failed'
+            t.run.add('error', f'交付未完成：{exc}')
+            save_run_log(t)
+        finally:
+            if t.is_note and t.run.state != 'paused':
+                t.pending_notes = None
+                t.save()
     threading.Thread(target=wait, daemon=True).start()
-    return {"ok": True, "taskId": t.id}
+    return {"ok": True, "taskId": t.id, "material_version": t.material_version()}
 
 
 def decode_bytes(b: bytes) -> str:
@@ -5454,7 +5684,11 @@ def export_pdf(docx_path: Path) -> dict:
         "try {$w.Visible=$false;$w.DisplayAlerts=0;$w.AutomationSecurity=3;"
         "$links=$w.Options.UpdateLinksAtOpen;$w.Options.UpdateLinksAtOpen=$false;"
         "$d=$w.Documents.Open($env:RW_SOURCE,$false,$true,$false);"
-        "try {$d.ExportAsFixedFormat($env:RW_DEST,17,$false)} finally {$d.Close($false)}"
+        "try {$d.Repaginate();$n=0;"
+        "if($d.Bookmarks.Exists('RWCoverEnd')){"
+        "$r=$d.Bookmarks.Item('RWCoverEnd').Range;"
+        "$n=[int]$r.Information(3)};"
+        "$d.ExportAsFixedFormat($env:RW_DEST,17,$false);Write-Output ('RWPages='+$n)} finally {$d.Close($false)}"
         "} finally {try {if ($null -ne $links) {$w.Options.UpdateLinksAtOpen=$links}} finally {$w.Quit()}}"
     )
     started = time.time()
@@ -5469,7 +5703,8 @@ def export_pdf(docx_path: Path) -> dict:
         if r.returncode == 0 and temporary.is_file() and temporary.stat().st_size > 0:
             temporary.replace(out)
             log(f"PDF 导出完成：{out}（{elapsed:.1f} 秒）")
-            return {"ok": True, "pdf": str(out)}
+            pages = re.search(rb'RWPages=(\d+)', r.stdout)
+            return {"ok": True, "pdf": str(out), "cover_pages": int(pages[1]) if pages else 0}
         log(f"PDF 导出失败（{elapsed:.1f} 秒）：{decode_bytes(r.stderr)[-400:]}")
         return {"ok": False, "error": decode_bytes(r.stderr)[-400:] or "转换失败（未安装 Word？）"}
     except Exception as e:
@@ -5507,8 +5742,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": False, "error": msg}, code)
 
     def _body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(n) if n else b""
+        if not hasattr(self, "_payload"):
+            n = int(self.headers.get("Content-Length") or 0)
+            self._payload = self.rfile.read(n) if n else b""
+        return self._payload
 
     def _json_body(self) -> dict:
         raw = self._body()
@@ -5528,7 +5765,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            self.route_post()
+            self.__dict__.pop('_payload', None)
+            path = unquote(urlparse(self.path).path)
+            match = re.fullmatch(r'/api/task/([^/]+)/(upload|materials/.+|template(?:/remove)?|run|resume|delete|pdf|note/export|replay/start)', path)
+            tid = match[1] if match else None
+            if path in ('/api/cover', '/api/note/task'):
+                tid = self._json_body().get('taskId')
+            task = get_task(tid) if tid else None
+            if task is None:
+                return self.route_post()
+            if not task.start_lock.acquire(blocking=False):
+                return self._err('当前任务正在处理其他操作，请稍后重试', 409)
+            try:
+                if task.run.state == 'running' or (task._replay and task._replay.state == 'running'):
+                    return self._err('任务正在运行，修改前请等待完成或先中止', 409)
+                revision = self.headers.get('X-Material-Version')
+                if revision and revision != task.material_version():
+                    return self._err('材料已在其他窗口更新，请从历史任务重新载入', 409)
+                return self.route_post()
+            finally:
+                task.start_lock.release()
+        except (MaterialRangeError, ValueError) as exc:
+            self._err(str(exc))
         except Exception as e:
             log(traceback.format_exc())
             self._err(f"服务端错误：{e}", 500)
@@ -5547,6 +5805,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err('未知执行驱动')
             rows, note = drivers.catalog(driver, dsh_home())
             return self._json(dict(ok=True, models=rows, note=note))
+
+        if p == '/api/course-preview':
+            from types import SimpleNamespace
+            draft = SimpleNamespace(info={k: (q.get(k) or [''])[0] for k in ('course', 'title')}, materials=[])
+            try:
+                c = workflow.choose(COURSES, match_course, draft, dict(course_key=(q.get('key') or ['auto'])[0]))
+                return self._json(dict(ok=True, course=c.get('name') or '通用理工科'))
+            except ValueError as exc:
+                return self._err(str(exc))
 
         if p == "/api/bootstrap":
             courses = [{"key": c["key"], "name": c["name"]} for c in COURSES]
@@ -5591,20 +5858,28 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/tasks":
             items = []
-            for d in sorted(TASKS.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)[:30]:
+            for d in sorted(TASKS.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
                 if not d.is_dir():
                     continue
                 t = Task.load(d)
                 if t:
                     items.append({"id": t.id, "kind": t.kind, "info": t.info,
                                   "created": t.created})
-            return self._json({"ok": True, "tasks": items})
+            query = (q.get('search') or [''])[0].strip().casefold()
+            kind = (q.get('kind') or [''])[0]
+            items = [row for row in items if (not kind or row['kind'] == kind)
+                     and query in (' '.join(str(row['info'].get(k, '')) for k in ('course', 'title', 'date', 'exam_date')) + ' ' + row['created']).casefold()]
+            total = len(items)
+            offset = max(0, int((q.get('offset') or [0])[0]))
+            limit = max(1, min(100, int(q['limit'][0]))) if q.get('limit') else total
+            return self._json(dict(ok=True, tasks=items[offset:offset+limit], total=total))
 
         m = re.match(r"^/api/task/([^/]+)$", p)
         if m:
             t = get_task(m.group(1))
             if not t:
                 return self._err("任务不存在", 404)
+            validate_delivery(t)
             return self._json({"ok": True, "task": t.public()})
 
         m = re.match(r"^/api/task/([^/]+)/log$", p)
@@ -5632,7 +5907,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("任务不存在", 404)
             if not t.is_note:
                 return self._err("只有复习笔记任务支持章节选择")
-            return self._json({"ok": True, "chapters": note_chapter_candidates(t)})
+            with t.start_lock:
+                if t.run.state != "running":
+                    fix_shared_extractions(t)
+                return self._json({"ok": True, "chapters": note_chapter_candidates(t)})
 
         m = re.match(r"^/api/task/([^/]+)/replay/env$", p)
         if m:
@@ -6062,6 +6340,7 @@ class Handler(BaseHTTPRequestHandler):
                 "export_pdf": bool(opts.get("export_pdf", True)),
                 "review_pdf": bool(opts.get("review_pdf", True)),
                 "course_key": opts.get("course_key") or "auto",
+                "paste_text": opts.get('paste_text', t.opts.get('paste_text', '')),
                 "permission_mode": permission_mode(opts),
                 "extra": opts.get("extra") or "",
             }
@@ -6150,6 +6429,7 @@ class Handler(BaseHTTPRequestHandler):
                 "export_pdf": bool(opts.get("export_pdf", True)),
                 "review_pdf": bool(opts.get("review_pdf", True)),
                 "course_key": opts.get("course_key") or "auto",
+                "paste_text": opts.get('paste_text', t.opts.get('paste_text', '')),
                 "permission_mode": permission_mode(opts),
                 "extra": opts.get("extra") or "",
             }

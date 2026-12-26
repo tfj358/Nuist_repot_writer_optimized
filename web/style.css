@@ -63,7 +63,16 @@ html, body {
 .brand-text h1 { margin: 0; font-size: 16px; letter-spacing: .2px; }
 .brand-text p { margin: 2px 0 0; font-size: 12px; color: var(--ink-3); }
 
-.topbar-actions { display: flex; align-items: center; gap: 10px; }
+.topbar-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.history-tools { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 18px; }
+.history-tools select { width:auto; }
+.history-tools input { min-width:0; flex:1; }
+.new-choices { display:grid; gap:12px; }
+.input-summary { font-size:13px; color:var(--ink-2); flex-basis:100%; min-width:0; }
+.input-summary summary { cursor:pointer; color:var(--blue); }
+.input-summary div { margin-top:8px; line-height:1.8; overflow-wrap:anywhere; white-space:pre-wrap; max-height:230px; overflow:auto; }
+.new-choices p { line-height:1.65; }
+@media (max-width:1250px) { .topbar { flex-wrap:wrap; } }
 
 .state-pill {
   font-size: 12px;
@@ -692,7 +701,7 @@ textarea { resize: vertical; line-height: 1.6; }
   grid-template-columns: 1fr 150px;
   gap: 14px 18px;
 }
-.run-bar { display: flex; align-items: center; gap: 14px; margin-top: 18px; }
+.run-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 18px; }
 .muted { color: var(--ink-3); font-size: 12px; }
 .small { font-size: 12px; }
 

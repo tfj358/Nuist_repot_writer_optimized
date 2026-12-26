@@ -95,7 +95,7 @@ def prompt(t, opts, config, driver, course, target, outline):
         "结构规划": "_work/报告结构规划.json",
         "制作说明": "输出/制作说明.md",
         "权限": opts.get("permission_mode", "workspace-write"),
-        "排版配置": layout_profile(t.info.get("course", "")),
+        "排版配置": layout_profile(course.get("key", "default")),
         "材料读取顺序": [
             {"path": m.get("path"), "group": m.get("role", "extra"),
              "order": m.get("order", 0), "image_hint": m.get("image_hint", "")}
@@ -228,6 +228,71 @@ def draw_chart(rows, spec):
     return result
 
 
+def body_styles(doc, t, profile):
+    """Create separate styles. Read explicit Word template values without importing its cover."""
+    from docx import Document
+    from docx.enum.style import WD_STYLE_TYPE
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Pt, RGBColor
+    from docx.oxml.ns import qn
+    template = None
+    if t.template:
+        src = (t.path / t.template["path"]).resolve()
+        if src.suffix.lower() == ".docx" and src.is_file() and src.is_relative_to(t.template_dir.resolve()):
+            template = Document(src)
+    section = doc.sections[-1]
+    if template:
+        source = template.sections[-1]
+        for field in ('orientation', 'page_width', 'page_height', 'left_margin', 'right_margin', 'top_margin', 'bottom_margin'):
+            val = getattr(source, field)
+            if val is not None:
+                setattr(section, field, val)
+    elif profile['orientation'] == 'portrait' and section.orientation == WD_ORIENT.LANDSCAPE:
+        section.orientation = WD_ORIENT.PORTRAIT
+        section.page_width, section.page_height = section.page_height, section.page_width
+    names = {}
+    for name, east, size, bold in [
+        ("Normal", "宋体", profile["body_pt"], False), ("Heading 1", "黑体", 14, True),
+        ("Heading 2", "黑体", 12, True), ("Caption", "宋体", profile["caption_pt"], False),
+        ("Cell", "宋体", profile["table_pt"], False)]:
+        key = "RW " + name
+        while key in doc.styles:
+            key += " Body"
+        style = doc.styles.add_style(key, WD_STYLE_TYPE.PARAGRAPH)
+        names[name] = style
+        ref = template.styles[name] if template and name in template.styles else None
+        if ref is not None:
+            fonts = ref.element.xpath('./w:rPr/w:rFonts')
+            if fonts:
+                east = fonts[0].get(qn('w:eastAsia')) or east
+            if ref.font.size is not None:
+                size = ref.font.size.pt
+            if ref.font.bold is not None:
+                bold = ref.font.bold
+        style.font.name = (ref.font.name if ref is not None else None) or 'Times New Roman'
+        style.font.size = Pt(size)
+        style.font.bold = bold
+        color = ref.font.color.rgb if ref is not None else None
+        style.font.color.rgb = color if color is not None else RGBColor(0, 0, 0)
+        style.element.rPr.rFonts.set(qn('w:eastAsia'), east)
+        fmt = style.paragraph_format
+        fmt.line_spacing = 1.15 if name == 'Cell' else 1.35
+        fmt.space_after = Pt(3 if name == 'Normal' else 0)
+        if name.startswith('Heading'):
+            fmt.space_before = Pt(8)
+            fmt.space_after = Pt(4)
+            from docx.oxml import OxmlElement
+            level = OxmlElement('w:outlineLvl')
+            level.set(qn('w:val'), str(int(name[-1])-1))
+            style.element.get_or_add_pPr().append(level)
+        if ref is not None:
+            for attr in ('alignment', 'space_before', 'space_after', 'first_line_indent', 'line_spacing'):
+                value = getattr(ref.paragraph_format, attr)
+                if value is not None:
+                    setattr(fmt, attr, value)
+    return names
+
+
 def render_report(t, raw, target):
     from docx import Document
     from docx.shared import Cm, Pt
@@ -237,24 +302,18 @@ def render_report(t, raw, target):
 
     obj = parse_report(raw)
     doc = Document(t.cover_path)
-    profile = layout_profile(t.info.get("course", ""))
-    # Apply fallback styles only to the body added by the host. The supplied
-    # cover and teacher template remain authoritative.
-    for name, font_name, size, bold in (
-        ("Normal", "宋体", profile["body_pt"], False),
-        ("Heading 1", "黑体", 14, True),
-        ("Heading 2", "黑体", 12, True),
-        ("Caption", "宋体", profile["caption_pt"], False),
-    ):
-        try:
-            style = doc.styles[name]
-            style.font.name = font_name
-            style.font.size = Pt(size)
-            style.font.bold = bold
-            style._element.rPr.rFonts.set(qn("w:eastAsia"), font_name)
-        except Exception:
-            pass
-    # Keep the cover styles intact. Formatting applies only to new body runs.
+    key = getattr(t, 'selected_course', None) or t.opts.get('course_key')
+    profile = layout_profile(t.info.get('course', '') if key in (None, 'auto') else key)
+    breaks = doc.element.body.xpath('./w:p[w:pPr/w:sectPr]')
+    if breaks:
+        index = max([int(x) for x in doc.element.body.xpath('.//w:bookmarkStart/@w:id') if x.isdigit()] or [0]) + 1
+        start = OxmlElement('w:bookmarkStart')
+        start.set(qn('w:name'), 'RWCoverEnd')
+        end = OxmlElement('w:bookmarkEnd')
+        for mark in (start, end):
+            mark.set(qn('w:id'), str(index))
+            breaks[-1].append(mark)
+    styles = body_styles(doc, t, profile)
     section = doc.sections[-1]
     available = ((section.page_width or Cm(21)) - (section.left_margin or Cm(2.5))
                  - (section.right_margin or Cm(2.5))) / Cm(1)
@@ -269,19 +328,13 @@ def render_report(t, raw, target):
     allowed.update((t.path / path).resolve() for path in getattr(t, 'scan_images', []))
 
     def paragraph(text, style="Normal", center=False):
-        p = doc.add_paragraph(style=style if style in doc.styles else 'Normal')
+        p = doc.add_paragraph(style=styles[style])
         if style.startswith('Heading'):
             p.paragraph_format.keep_with_next = True
         if center:
             p.alignment = 1
         run = p.add_run(str(text))
-        run.font.name = "Times New Roman"
-        run.font.size = Pt({'Heading 1': 14, 'Heading 2': 12, 'Caption': profile['caption_pt']}.get(style, profile['body_pt']))
-        run.bold = style.startswith('Heading')
-        run._element.rPr.rFonts.set(
-            qn("w:eastAsia"), "黑体" if style.startswith("Heading") else "宋体"
-        )
-        p.paragraph_format.line_spacing = 1.35
+        run.font.size = styles[style].font.size
         return p
 
     if not obj.get("blocks"):
@@ -297,8 +350,14 @@ def render_report(t, raw, target):
                 if path not in allowed or not path.is_relative_to(t.path.resolve()):
                     raise ValueError('图片不在本任务清单内')
                 with Image.open(path) as im:
-                    width = min(available, 17 * im.width / im.height, im.width * 2.54 / 120)
-            p = doc.add_paragraph()
+                    height = ((section.page_height or Cm(29.7)) - (section.top_margin or Cm(2.5))
+                              - (section.bottom_margin or Cm(2.5))) / Cm(1) - 2
+                    if height <= 0 or available <= 0:
+                        raise ValueError('模板页边距未留出可用图幅')
+                    width = min(available, height * im.width / im.height)
+                    if not profile['drawing_scale']:
+                        width = min(width, 17 * im.width / im.height, im.width * 2.54 / 120)
+            p = doc.add_paragraph(style=styles["Normal"])
             p.alignment = 1
             p.paragraph_format.keep_with_next = True
             p.add_run().add_picture(path if typ == "chart" else str(path), width=Cm(width))
@@ -323,10 +382,8 @@ def render_report(t, raw, target):
                 for cell, value in zip(line.cells, row):
                     cell.text = str(value)
                     for p in cell.paragraphs:
-                        for run in p.runs:
-                            run.font.name = "Times New Roman"
-                            run.font.size = Pt(profile["table_pt"])
-                            run._element.rPr.rFonts.set(qn("w:eastAsia"), "宋体")
+                        p.style = styles["Cell"]
+                        p.alignment = 1
             # Keep a table from splitting immediately after its caption when it fits.
             if table.rows:
                 table.rows[0]._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
@@ -337,7 +394,7 @@ def render_report(t, raw, target):
                     for p in cell.paragraphs:
                         p.paragraph_format.keep_with_next = True
         elif typ == 'equation':
-            p = doc.add_paragraph()
+            p = doc.add_paragraph(style=styles["Normal"])
             p.alignment = 1
             math = OxmlElement('m:oMath')
             run = OxmlElement('m:r')
