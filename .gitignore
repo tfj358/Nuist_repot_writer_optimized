@@ -50,3 +50,6 @@ replay_scripts/
 .idea/
 Thumbs.db
 desktop.ini
+
+!vendor/plot-wheels/
+!vendor/plot-wheels/*.whl

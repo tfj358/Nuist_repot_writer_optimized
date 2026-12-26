@@ -3,8 +3,16 @@
 [下载完整 Windows ZIP](https://github.com/tfj358/Nuist_repot_writer_optimized/archive/refs/heads/main.zip) · [查看优化对比](docs/skill-reportwriter-optimization.md) · [原版 ReportWriter v1.2](https://github.com/KuruPeko/Nuist_repot_writer/tree/d9fca96)
 
 1. 在 Windows 10/11 准备 Python 环境，安装并登录 Codex、DeepSeek Harness（DSH）或 WorkBuddy 中的任意一个，需要逐页复核时使用支持读图的模型和本机桌面版 Microsoft Word。
-2. 完整解压到可写目录，双击 **一键安装.exe**，按提示完成自检。以后双击 **ReportWriter.exe**。包内含宿主、启动器、两个完整 Skill、示例和 PDF 解析依赖。
+2. 完整解压到可写目录，双击 **一键安装.exe**，按提示完成自检。以后双击 **ReportWriter.exe**。包内含宿主、启动器、两个完整 Skill、示例、PDF 解析依赖和 Matplotlib 离线绘图包。
 3. 在实验报告页上传材料与教师模板。默认勾选「同时导出 PDF」和「逐页复核并自动修订一次」。只需要 Word 文档时可以关闭 PDF 导出。
+
+## 第十一次更新 · 实验报告与复习笔记内置 Matplotlib
+
+**Windows x64 用户推荐使用带 pip 的 64 位 CPython 3.12。** 完整下载并解压 ZIP 后，双击「一键安装.exe」。安装器从 `vendor/plot-wheels/` 读取 11 个离线包（约 32 MiB），将 Matplotlib 3.11.2 及其依赖安装到程序目录下的 `vendor/plot312/`，不改动全局 Python。绘图组件可离线安装，调用在线模型仍需联网。
+
+- **检查安装结果**　看到 `Offline Matplotlib 3.11.2 OK` 表示已在隔离环境中成功绘制测试曲线。重新启动 ReportWriter 后，实验报告和复习笔记的任务脚本均可调用 Matplotlib，默认用 Agg 后端在后台绘图。具体图表仍由任务脚本决定。
+- **已有安装或需要修复**　退出程序，保留原配置和任务目录。使用 ReportWriter 配置的解释器在新版程序目录运行 `python tools/install_plot.py`。如果 `python` 指向其他版本，请换成配置中的解释器路径。此命令仅安装和检查绘图组件。
+- **其他 Python 版本或平台**　安装器检查当前解释器能否导入 Matplotlib。若提示缺失，请用该解释器执行 `python -m pip install matplotlib`，或切换到上述离线包支持的环境。
 
 ## 第十次更新 · 任务隔离、课程排版、可选图片复核与断线恢复
 
@@ -211,7 +219,7 @@ llm-deepseek: no API key for provider route "deepseek-official"
 
 1. 找到可用的 Python 3（优先用 DSH 自带的那个），校验 `python-docx` / `Pillow`
 2. 找到 `dsh.cmd`（找不到会让你粘贴路径），并检查程序目录 `skill\` 下的 `nuist-stem-lab-report` / `exam-cram-notes`
-3. 检查 `vendor\` 里的 `pypdf`（已内置，通常直接通过；缺失时才尝试联网补装）
+3. 检查 `vendor\` 里的 `pypdf`（已内置，通常直接通过；缺失时才尝试联网补装），并安装或检查 Matplotlib 绘图组件
 4. **选择工作区**：任务、材料和报告存放的根目录，默认 `%LOCALAPPDATA%\ReportWriter\tasks`，
    安装时可以直接输入其他路径；已有历史任务不会自动迁移
 5. 按检测结果重写 `config.json`（`python` / `dsh` / `skill_root` / `note_skill_root` 都写成可移植形式）
