@@ -21,6 +21,7 @@ import queue
 import re
 import shlex
 import subprocess
+import shutil
 import threading
 import time
 import traceback
@@ -377,7 +378,8 @@ def ps_run(script: str, params: dict, timeout: int = 90) -> tuple[int, str]:
             cmd.append(f"-{k}")
         else:
             cmd += [f"-{k}", str(v)]
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return r.returncode, decode_bytes(r.stdout) + decode_bytes(r.stderr)
 
 
@@ -474,15 +476,7 @@ class SerialSession:
 
 # ---------------------------------------------------------------- 软件探测
 def _where_first(name: str) -> str:
-    try:
-        r = subprocess.run(["where", name], capture_output=True, timeout=15)
-        for line in decode_bytes(r.stdout).splitlines():
-            line = line.strip()
-            if line and Path(line).exists():
-                return line
-    except Exception:
-        pass
-    return ""
+    return shutil.which(name) or ""
 
 
 def _glob_first(patterns) -> str:
@@ -709,7 +703,7 @@ def _run_matlab_batch(plan: dict, art_dir: Path, state: ReplayState,
     t0 = time.time()
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=max(120, timeout),
-                           cwd=str(mrun))
+                           cwd=str(mrun), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = decode_bytes(r.stdout) + decode_bytes(r.stderr)
         code = r.returncode
     except subprocess.TimeoutExpired:
@@ -798,7 +792,7 @@ def run_replay(plan: dict, art_dir: Path, state: ReplayState, cancel,
             try:
                 if p.poll() is None:
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                                   capture_output=True, timeout=30)
+                                   capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception:
                 pass
 
@@ -810,7 +804,7 @@ def run_replay(plan: dict, art_dir: Path, state: ReplayState, cancel,
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command",
                  "Get-Process | Where-Object { $_.MainWindowTitle -like '*" +
                  window.replace("'", "''") + "*' } | Stop-Process -Force"],
-                capture_output=True, timeout=30)
+                capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception:
             pass
 

@@ -315,6 +315,9 @@ async function api(path, opts = {}) {
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
     const data = await res.json();
+    if (data.error === '未知接口' && path.includes('/materials/')) {
+      throw new Error('连接到了旧版后台，请从桌面重新打开 ReportWriter。');
+    }
     if (data.ok === false) throw new Error(data.error || '请求失败');
     return data;
   }
@@ -323,6 +326,7 @@ async function api(path, opts = {}) {
 }
 
 function setState(pill, text) {
+  $('card2').inert = pill === 'running';
   const p = $('statePill');
   p.dataset.state = pill;
   p.textContent = text;
@@ -349,12 +353,26 @@ function writeInfo(info = {}) {
     if (!info[k] && (el.tagName === 'SELECT' || el.type === 'color')) continue;
     // select 只认得已存在的 option，旧字体名对不上就别动
     if (el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === info[k])) continue;
-    el.value = info[k];
+    el.value = k === 'date' ? isoDay(info[k]) : info[k];
   }
 }
 
 // 封面字段全部可选：留空的字段不会出现在封面上（单独整行省略）。
+function isoDay(value) {
+  const s = String(value || '').trim();
+  const parts = s.match(/^(\d{4})\s*[-./年]\s*(\d{1,2})\s*[-./月]\s*(\d{1,2})\s*日?$/);
+  return parts ? parts.slice(1).map(v => v.padStart(2,'0')).join('-') : s;
+}
+
 function validate(info) {
+  info.date = isoDay(info.date);
+  $('datePicker').value = info.date;
+  if (info.date && !$('datePicker').value) {
+    toast('请填写有效的实验日期，例如 2026-12-01');
+    $('fDate').focus();
+    return false;
+  }
+  $('fDate').value = info.date;
   return true;
 }
 
@@ -362,7 +380,7 @@ function validate(info) {
 function coverHistoryLabel(r) {
   const bits = [r.course, r.title, r.name].filter(Boolean);
   if (r.sid) bits.push(`学号 …${r.sid.slice(-4)}`);
-  if (r.date) bits.push(r.date);
+  if (r.date) bits.push(isoDay(r.date));
   return bits.join(' · ') || '未命名记录';
 }
 
@@ -392,7 +410,7 @@ function fillCoverFromHistory(index) {
     sid: 'fSid', teacher: 'fTeacher', date: 'fDate', school: 'fSchool',
   };
   for (const [k, id] of Object.entries(map)) {
-    if (r[k] !== undefined) $(id).value = r[k] || '';
+    if (r[k] !== undefined) $(id).value = k === 'date' ? isoDay(r[k]) : r[k] || '';
   }
   if (r.school_font && [...$('fSchoolFont').options].some((o) => o.value === r.school_font)) {
     $('fSchoolFont').value = r.school_font;
@@ -548,9 +566,16 @@ async function refreshPreview() {
 }
 
 /* ---------------- 生成封面 ---------------- */
+function coverKey(info) {
+  const mode = tplMode();
+  const template = mode === 'custom' && tpl.id ? [tpl.id, collectTplMapping()] : null;
+  return JSON.stringify([info, mode, template]);
+}
+
 async function makeCover(silent = false) {
   const info = readInfo();
   if (!validate(info)) return null;
+  const key = coverKey(info);
   const payload = { info, taskId: state.taskId, template_mode: tplMode() };
   if (tplMode() === 'custom') {
     if (tpl.id) {
@@ -572,7 +597,9 @@ async function makeCover(silent = false) {
       body: JSON.stringify(payload),
     });
     state.taskId = data.task.id;
+    setMaterials(data.task);
     state.coverTemplate = data.task.cover_template || null;
+    state.coverKey = key;
     if (Array.isArray(data.cover_history)) renderCoverHistory(data.cover_history);
     const kind = state.coverTemplate ? '课程模板' : '内置模板';
     const course = data.task.info.course || '';
@@ -593,7 +620,29 @@ async function makeCover(silent = false) {
 const materialRoleLabels = {
   task: '任务要求', template: '模板', image: '图片证据', data: '数据记录', extra: '补充说明',
 };
-const materialRoleOrder = ['task', 'template', 'image', 'data', 'extra'];
+const allRoles = Object.keys(materialRoleLabels);
+let materialRoleOrder = [...allRoles];
+let materialPresets = {};
+let materialSave = Promise.resolve(true);
+let orderRevision = 0;
+let dragging = null;
+let importing = false;
+
+async function editMaterials(action) {
+  if (importing || state.running || rstate.running) return toast('请等待当前操作完成');
+  importing = true;
+  $('matList').inert = true;
+  document.querySelector('.material-orderbar').inert = true;
+  try {
+    if (!await materialSave) return toast('顺序保存失败，请重新调整后再试');
+    await action();
+  } finally {
+    importing = false;
+    $('matList').inert = false;
+    document.querySelector('.material-orderbar').inert = false;
+  }
+}
+
 
 function isImageMaterial(m) {
   const kind = String((m && m.kind) || '');
@@ -609,33 +658,117 @@ function materialRole(m) {
   return 'extra';
 }
 
-async function saveMaterialOrder(items) {
-  if (!state.taskId) return;
-  try {
-    const data = await api(`/api/task/${state.taskId}/materials/order`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: items.map((m, index) => ({
-        path: m.path, role: materialRole(m), order: index, image_hint: m.image_hint || '',
-      })) }),
-    });
-    applyTask(data.task);
-  } catch (e) { toast(e.message); }
+function orderStatus(message, failed = false) {
+  $('orderStatus').textContent = message;
+  $('orderStatus').classList.toggle('error', failed);
 }
 
-function materialOrderItems() {
-  return Array.from(state.materials || []);
+function orderedItems() {
+  return materialRoleOrder.flatMap(role => state.materials.filter(m => materialRole(m) === role));
 }
 
-async function applyMaterialPreset(preset) {
-  if (!state.taskId) return;
-  try {
-    const data = await api(`/api/task/${state.taskId}/materials/preset`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ preset }),
-    });
-    applyTask(data.task);
-    toast('材料读取顺序已更新');
-  } catch (e) { toast(e.message); }
+function saveMaterialOrder(redraw = true) {
+  if (!state.taskId || state.running) return;
+  const id = state.taskId;
+  const revision = ++orderRevision;
+  state.materials = orderedItems();
+  if (redraw) renderMats();
+  const body = JSON.stringify({groups: materialRoleOrder, items: state.materials.map(m => ({
+    path: m.path, role: materialRole(m), image_hint: m.image_hint || '',
+  }))});
+  orderStatus('正在保存顺序和图片用途…');
+  materialSave = materialSave.then(async () => {
+    try {
+      await api('/api/task/' + id + '/materials/order', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body,
+      });
+      if (revision === orderRevision) orderStatus('读取顺序和图片用途已保存');
+      return true;
+    } catch (e) {
+      if (revision === orderRevision) orderStatus('保存失败，请重新调整后再开始。' + e.message, true);
+      return false;
+    }
+  });
+}
+
+function applyMaterialPreset(preset) {
+  if (!state.taskId || state.running) return;
+  if (!materialPresets[preset]) return toast('未载入排序预设，请重新打开新版 ReportWriter');
+  materialRoleOrder = [...materialPresets[preset]];
+  saveMaterialOrder();
+}
+
+function moveGroup(role, index) {
+  if (index < 0 || index >= materialRoleOrder.length) return;
+  materialRoleOrder.splice(materialRoleOrder.indexOf(role), 1);
+  materialRoleOrder.splice(index, 0, role);
+  saveMaterialOrder();
+}
+
+function moveFile(file, role, before = null) {
+  if (file === before) return;
+  const list = state.materials.filter(m => m !== file);
+  file.role = role;
+  list.splice(before ? list.indexOf(before) : list.length, 0, file);
+  state.materials = list;
+  saveMaterialOrder();
+}
+
+function materialDrag(node, role, file = null) {
+  node.draggable = true;
+  node.ondragstart = e => {
+    if (e.target.closest('input,select,button')) return e.preventDefault();
+    dragging = {role, file};
+    e.dataTransfer.setData('application/x-reportwriter', 'move');
+    e.dataTransfer.effectAllowed = 'move';
+    node.classList.add('dragging');
+  };
+  node.ondragend = () => {
+    dragging = null;
+    node.classList.remove('dragging');
+    document.querySelectorAll('#matList .drop-target').forEach(el => el.classList.remove('drop-target'));
+  };
+  node.ondragover = e => {
+    if (!dragging) return;
+    e.preventDefault();
+    node.classList.add('drop-target');
+  };
+  node.ondragleave = () => node.classList.remove('drop-target');
+  node.ondrop = e => {
+    if (!dragging || e.dataTransfer.files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const from = dragging;
+    dragging = null;
+    node.classList.remove('drop-target');
+    if (!from.file) return moveGroup(from.role, materialRoleOrder.indexOf(role));
+    let before = file;
+    if (file && e.clientY > node.getBoundingClientRect().top + node.offsetHeight / 2) {
+      const group = state.materials.filter(m => materialRole(m) === role);
+      before = group[group.indexOf(file) + 1] || null;
+    }
+    moveFile(from.file, role, before);
+  };
+}
+
+function setMaterials(task) {
+  state.materials = task.materials || [];
+  materialRoleOrder = task.material_groups ||
+    [...new Set([...state.materials.map(materialRole), ...allRoles])];
+  orderRevision++;
+  materialSave = Promise.resolve(true);
+  orderStatus(!task.material_groups && state.materials.length
+    ? '旧任务按文件序号读取。调整后按分组顺序保存。' : '');
+  renderMats();
+}
+
+// Do not reload settings, the full log, or external software on each edit.
+function refreshMaterials(task) {
+  if (task.id !== state.taskId) return;
+  setMaterials(task);
+  state.template = task.template || null;
+  renderTemplate();
+  renderReplayFiles();
 }
 
 function icoOf(kind) {
@@ -660,29 +793,30 @@ function renderTemplate() {
 function renderMats() {
   const ul = $('matList');
   ul.innerHTML = '';
-  const groups = new Map(materialRoleOrder.map((role) => [role, []]));
-  materialOrderItems().forEach((m) => groups.get(materialRole(m)).push(m));
-  for (const role of materialRoleOrder) {
-    const items = groups.get(role);
-    if (!items.length) continue;
+  document.querySelectorAll('[data-material-preset]').forEach(button => {
+    button.disabled = !state.taskId;
+  });
+  if (!state.taskId) return;
+  const numbers = new Map(state.materials.map((m, i) => [m, i + 1]));
+  for (const [idx, role] of materialRoleOrder.entries()) {
+    const items = state.materials.filter(m => materialRole(m) === role);
     const header = document.createElement('li');
     header.className = 'mat-group-title';
-    header.textContent = materialRoleLabels[role];
     header.dataset.role = role;
-    header.addEventListener('dragover', (event) => event.preventDefault());
-    header.addEventListener('drop', (event) => {
-      event.preventDefault();
-      const source = state.materials.find((item) => item.path === event.dataTransfer.getData('text/plain'));
-      if (!source) return;
-      source.role = role;
-      state.materials = materialOrderItems();
-      renderMats(); saveMaterialOrder(state.materials);
-    });
+    header.innerHTML = '<span></span><button class="btn ghost tiny group-up">↑ 上移组</button>' +
+      '<button class="btn ghost tiny group-down">↓ 下移组</button>';
+    header.firstChild.textContent = (idx + 1) + '. ' + materialRoleLabels[role] + '  (' + items.length + ')';
+    const up = header.querySelector('.group-up'), down = header.querySelector('.group-down');
+    up.disabled = idx === 0;
+    down.disabled = idx === materialRoleOrder.length - 1;
+    up.onclick = () => moveGroup(role, idx - 1);
+    down.onclick = () => moveGroup(role, idx + 1);
+    materialDrag(header, role);
     ul.appendChild(header);
-    items.forEach((m) => {
+    items.forEach((m, pos) => {
       const li = document.createElement('li');
       li.className = 'mat';
-      li.draggable = true;
+      materialDrag(li, role, m);
       const imgCount = (m.images || []).length;
       const canHint = isImageMaterial(m);
       li.innerHTML = `
@@ -698,7 +832,7 @@ function renderMats() {
           </div>
         </div>
         <button class="del" title="移除">×</button>`;
-      li.querySelector('.nm').textContent = m.name;
+      li.querySelector('.nm').textContent = '#' + numbers.get(m) + '  ' + m.name;
       li.querySelector('.sub').textContent =
         [m.kind, m.size, m.note, imgCount ? `内嵌图 ${imgCount}` : '']
           .filter(Boolean).join(' · ');
@@ -712,36 +846,19 @@ function renderMats() {
       if (canHint) {
         const input = li.querySelector('.mat-image-hint');
         input.value = m.image_hint || '';
-        input.onchange = () => { m.image_hint = input.value.trim(); saveMaterialOrder(materialOrderItems()); };
+        input.oninput = () => { m.image_hint = input.value.trim(); };
+        input.onchange = () => saveMaterialOrder(false);
       }
-      select.onchange = () => { m.role = select.value; renderMats(); saveMaterialOrder(materialOrderItems()); };
-      li.querySelector('.mat-up').onclick = () => moveMaterial(m, -1);
-      li.querySelector('.mat-down').onclick = () => moveMaterial(m, 1);
-      li.querySelector('.del').onclick = () => removeMat(m.path);
-      li.addEventListener('dragstart', (event) => { event.dataTransfer.setData('text/plain', m.path); li.classList.add('dragging'); });
-      li.addEventListener('dragend', () => li.classList.remove('dragging'));
-      li.addEventListener('dragover', (event) => event.preventDefault());
-      li.addEventListener('drop', (event) => {
-        event.preventDefault();
-        const source = state.materials.find((item) => item.path === event.dataTransfer.getData('text/plain'));
-        if (!source || source === m) return;
-        const all = materialOrderItems();
-        const from = all.indexOf(source); const to = all.indexOf(m);
-        all.splice(from, 1); all.splice(to, 0, source);
-        state.materials = all; renderMats(); saveMaterialOrder(all);
-      });
+      select.onchange = () => moveFile(m, select.value);
+      const earlier = li.querySelector('.mat-up'), later = li.querySelector('.mat-down');
+      earlier.disabled = pos === 0;
+      later.disabled = pos === items.length - 1;
+      earlier.onclick = () => moveFile(m, role, items[pos - 1]);
+      later.onclick = () => moveFile(m, role, items[pos + 2]);
+      li.querySelector('.del').onclick = () => editMaterials(() => removeMat(m.path));
       ul.appendChild(li);
     });
   }
-}
-
-function moveMaterial(material, delta) {
-  const all = materialOrderItems();
-  const index = all.indexOf(material);
-  const next = index + delta;
-  if (index < 0 || next < 0 || next >= all.length) return;
-  all.splice(index, 1); all.splice(next, 0, material);
-  state.materials = all; renderMats(); saveMaterialOrder(all);
 }
 
 async function removeMat(path) {
@@ -752,16 +869,17 @@ async function removeMat(path) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),
     });
-    applyTask(data.task);
+    refreshMaterials(data.task);
   } catch (e) { toast(e.message); }
 }
 
 function applyTask(task, restore = false) {
   state.taskId = task.id;
-  state.materials = task.materials || [];
+  setMaterials(task);
   state.template = task.template || null;
   state.coverTemplate = task.cover_template || null;
-  renderMats();
+  tpl.id = null;
+  tpl.data = null;
   renderTemplate();
   setUsage((task.run && task.run.usage) || null);
   const o = task.opts || {};
@@ -802,6 +920,7 @@ function applyTask(task, restore = false) {
     $('tplMap').hidden = true;
     $('previewFoot').textContent = '预览按本机字体渲染，最终以生成的 DOCX 为准';
   }
+  state.coverKey = task.cover ? coverKey(readInfo()) : null;
   if (task.replay) replayRestore(task.replay);
   loadReplayEnv();
   replayLog(task);
@@ -828,20 +947,22 @@ async function replayLog(task) {
     }
   } catch (e) { /* 忽略 */ }
 
-  if (!lines.length) {
+  if (!lines.length && task.has_log !== false) {
     try {
       const r = await fetch(`/api/file/${task.id}/${encodeURIComponent('运行记录.log')}`);
       if (r.ok) {
         const txt = await r.text();
+        if (state.taskId !== task.id || state.running) return;
         $('logbox').hidden = false;
         $('log').textContent = txt.split('\n').slice(-600).join('\n');
       }
     } catch (e) { /* 忽略 */ }
   }
 
-  if (state.taskId !== task.id) return;
+  if (state.taskId !== task.id || state.running) return;
   if (runState === 'running') {
     state.running = true;
+    $('card2').inert = true;
     $('btnRun').disabled = true;
     $('fDriver').disabled = true;
     reportModels.lockModelControls(true);
@@ -873,8 +994,12 @@ function showWarnings(warnings) {
   w.textContent = '⚠ ' + warnings.join('；');
 }
 
-async function uploadFiles(fileList) {
+function uploadFiles(fileList) {
   const files = Array.from(fileList || []);
+  if (files.length) return editMaterials(() => importFiles(files));
+}
+
+async function importFiles(files) {
   if (!files.length) return;
   if (!state.taskId) {
     const tid = await makeCover(true);
@@ -885,7 +1010,7 @@ async function uploadFiles(fileList) {
   toast(`正在解析 ${files.length} 个文件…`, 8000);
   try {
     const data = await api(`/api/task/${state.taskId}/upload`, { method: 'POST', body: fd });
-    applyTask(data.task);
+    refreshMaterials(data.task);
     toast(`已加入 ${data.added.length} 个材料`);
     showWarnings(data.warnings);
   } catch (e) {
@@ -911,7 +1036,7 @@ async function readFolder() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths: [path] }),
     });
-    applyTask(data.task);
+    refreshMaterials(data.task);
     toast(`已从文件夹加入 ${data.added.length} 个材料`);
     showWarnings(data.warnings);
     $('folderPath').value = '';
@@ -923,8 +1048,12 @@ async function readFolder() {
 /* ---------------- 教师模板 ---------------- */
 const TEMPLATE_EXTS = ['.docx', '.doc', '.dotx', '.pdf'];
 
-async function uploadTemplate(fileList) {
+function uploadTemplate(fileList) {
   const file = Array.from(fileList || [])[0];
+  if (file) return editMaterials(() => importTemplate(file));
+}
+
+async function importTemplate(file) {
   if (!file) return;
   const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
   if (!TEMPLATE_EXTS.includes(ext)) {
@@ -940,7 +1069,7 @@ async function uploadTemplate(fileList) {
   toast('正在解析模板…', 8000);
   try {
     const data = await api(`/api/task/${state.taskId}/template`, { method: 'POST', body: fd });
-    applyTask(data.task);
+    refreshMaterials(data.task);
     toast('模板已加入，写报告时会优先按它排版');
     showWarnings(data.warnings);
   } catch (e) {
@@ -953,22 +1082,26 @@ async function removeTemplate() {
   if (!confirm('移除当前实验报告模板？')) return;
   try {
     const data = await api(`/api/task/${state.taskId}/template/remove`, { method: 'POST' });
-    applyTask(data.task);
+    refreshMaterials(data.task);
     toast('模板已移除');
   } catch (e) { toast(e.message); }
 }
 
 /* ---------------- 运行 ---------------- */
 async function runTask() {
+  if (importing) return toast('材料正在导入，请稍候');
+  if (document.activeElement?.matches('.mat-image-hint')) document.activeElement.blur();
+  if (!await materialSave) return toast('材料顺序保存失败，请重新调整后再开始');
   if (reportModels.loading) return toast('模型列表正在加载，请稍后重试');
   if (state.running) return;
   if (rstate.running) return toast('自动复现进行中，等复现结束再开始写报告');
   if (noteState.running) return toast('复习笔记正在生成中，等它结束再开始写报告');
   const info = readInfo();
   if (!validate(info)) return;
-  if (!state.taskId) {
-    const tid = await makeCover(true);
-    if (!tid) return;
+  if (!state.taskId || state.coverKey !== coverKey(info)) {
+    let ready = false;
+    await editMaterials(async () => { ready = !!await makeCover(true); });
+    if (!ready) return;
   }
   const paste = $('pasteText').value.trim();
   if (!state.materials.length && !paste) {
@@ -1009,6 +1142,7 @@ async function runTask() {
   $('fDriver').disabled = true;
   reportModels.lockModelControls(true);
   $('btnRun').disabled = true;
+  state.running = true;
   $('btnCancel').hidden = false;
   $('btnPause').hidden = $('fDriver').value !== 'dsh';
   $('btnPause').disabled = false;
@@ -1036,6 +1170,7 @@ async function runTask() {
     state.running = true;
     pollLog();
   } catch (e) {
+    state.running = false;
     toast(e.message);
     resetRunUI('failed', '启动失败');
   }
@@ -1055,6 +1190,9 @@ async function pauseRun() {
 }
 
 async function resumeTask() {
+  if (importing) return toast('材料正在导入，请稍候');
+  if (document.activeElement?.matches('.mat-image-hint')) document.activeElement.blur();
+  if (!await materialSave) return toast('材料顺序保存失败，请重新调整后再开始');
   if (reportModels.loading) return toast('模型列表正在加载，请稍后重试');
   if (!state.taskId) return;
   const permission = $('fPermission').value;
@@ -2490,21 +2628,21 @@ function fillDefaultSteps(force = false) {
   rstate.stepsDirty = false;
 }
 
-async function loadReplayEnv() {
+function renderReplayFiles() {
+  const sel = $('rFile');
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">（无）</option>';
+  for (const c of state.materials) sel.add(new Option(c.name + '（' + c.kind + '）', c.path));
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+}
+
+async function loadReplayEnv(force = false) {
   if (!state.taskId) return;
+  renderReplayFiles();
+  if (!force && rstate.env) return;
   try {
-    const d = await api(`/api/task/${state.taskId}/replay/env`);
+    const d = await api('/api/task/' + state.taskId + '/replay/env');
     rstate.env = d;
-    const sel = $('rFile');
-    const prev = sel.value;
-    sel.innerHTML = '<option value="">（无）</option>';
-    for (const c of d.candidates || []) {
-      const o = document.createElement('option');
-      o.value = c.path;
-      o.textContent = `${c.name}（${c.kind}）`;
-      sel.appendChild(o);
-    }
-    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
     const ps = $('rPort');
     const prevPort = ps.value;
     ps.innerHTML = '<option value="">（不使用）</option>';
@@ -2629,6 +2767,9 @@ function replayRestore(replay) {
 }
 
 async function startReplay() {
+  if (importing) return toast('材料正在导入，请稍候');
+  if (document.activeElement?.matches('.mat-image-hint')) document.activeElement.blur();
+  if (!await materialSave) return toast('材料顺序保存失败，请重新调整后再开始');
   if (rstate.running) return toast('复现已经在进行中了');
   if (state.running) return toast('报告正在生成中，不能同时复现');
   if (noteState.running) return toast('复习笔记正在生成中，不能同时复现');
@@ -2688,9 +2829,7 @@ async function pollReplay() {
         else if (d.state === 'canceled') toast('复现已停止');
         else toast(`复现未完成：${d.summary || '看日志最后几行'}`, 5200);
         const full = await api(`/api/task/${state.taskId}`);
-        state.materials = full.task.materials || [];
-        renderMats();
-        loadReplayEnv();
+        refreshMaterials(full.task);
       }
     } catch (e) {
       clearInterval(rstate.timer);
@@ -2933,10 +3072,11 @@ async function openHistory() {
         await removeTask(t, row);
       };
       row.onclick = async () => {
-        if (state.running || noteState.running) {
+        if (state.running || noteState.running || importing) {
           toast('有任务正在运行，结束后再载入历史任务');
           return;
         }
+        if (!await materialSave && !confirm('材料顺序保存失败，仍要载入历史任务吗？')) return;
         const full = await api(`/api/task/${t.id}`);
         if (full.task.kind === 'notes' || full.task.kind === 'note') {
           switchMode('notes');
@@ -2987,13 +3127,14 @@ function blankTask() {
   reportModels.updateDriverUI();
   reportModels.loadModels();
   state.taskId = null;
-  state.materials = [];
+  setMaterials({});
   state.template = null;
   state.coverTemplate = null;
   renderMats();
   renderTemplate();
   $('coverState').textContent = '尚未生成';
-  $('card2').classList.add('disabled');
+  $('fDate').value = todayStr();
+  $('card2').classList.remove('disabled');
   $('card3').classList.add('disabled');
   enableReplayCard(false);
   resetReplayUI();
@@ -3062,6 +3203,7 @@ function todayStr() {
 async function boot() {
   try {
     const data = await api('/api/bootstrap');
+    materialPresets = data.material_presets || {};
     state.auth = data.auth || null;
     state.drivers = data.drivers || [];
     const available = state.drivers.filter(d => d.available);
@@ -3084,7 +3226,7 @@ async function boot() {
     }
     updatePermWarn();
     updateNotePermWarn();
-    $('fDate').value = data.today || todayStr();
+    if (!$('fDate').value && !state.taskId) $('fDate').value = data.today || todayStr();
     renderCoverHistory(data.cover_history || []);
     checkSkillUpdate();
     fillDefaultSteps(true);
@@ -3122,6 +3264,14 @@ async function boot() {
 }
 
 /* ---------------- 事件绑定 ---------------- */
+$('fDate').value = todayStr();
+$('fDate').onchange = () => { $('fDate').value = isoDay($('fDate').value); };
+$('datePicker').onpointerdown = () => { $('datePicker').value = isoDay($('fDate').value); };
+$('datePicker').onchange = () => {
+  $('fDate').value = $('datePicker').value;
+  schedulePreview();
+};
+renderMats();
 FIELDS.forEach(([, id]) => {
   $(id).addEventListener('input', schedulePreview);
   $(id).addEventListener('change', schedulePreview);
@@ -3130,7 +3280,7 @@ FIELDS.forEach(([, id]) => {
 
 $('fPermission').addEventListener('change', updatePermWarn);
 
-$('btnCover').onclick = () => makeCover(false);
+$('btnCover').onclick = () => editMaterials(() => makeCover(false));
 $('fCoverHistory').addEventListener('change', (e) => {
   if (e.target.value !== '') fillCoverFromHistory(e.target.value);
 });
@@ -3147,20 +3297,20 @@ $('fileInput').onchange = (e) => {
   e.target.value = '';
 };
 
-$('btnFolder').onclick = readFolder;
-$('[data-material-preset="report"]').onclick = () => applyMaterialPreset('report');
-$('[data-material-preset="engineering"]').onclick = () => applyMaterialPreset('engineering');
-$('[data-material-preset="data"]').onclick = () => applyMaterialPreset('data');
+$('btnFolder').onclick = () => editMaterials(readFolder);
+document.querySelectorAll('[data-material-preset]').forEach(button => {
+  button.onclick = () => applyMaterialPreset(button.dataset.materialPreset);
+});
 $('folderPath').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
-    readFolder();
+    editMaterials(readFolder);
   }
 });
 
 $('btnTemplate').onclick = () => $('templateInput').click();
 $('btnTemplateReplace').onclick = () => $('templateInput').click();
-$('btnTemplateRemove').onclick = removeTemplate;
+$('btnTemplateRemove').onclick = () => editMaterials(removeTemplate);
 $('templateInput').onchange = (e) => {
   uploadTemplate(e.target.files);
   e.target.value = '';
@@ -3261,7 +3411,7 @@ $('rSteps').addEventListener('input', () => { rstate.stepsDirty = true; });
 $('btnReplay').onclick = startReplay;
 $('btnReplayStop').onclick = stopReplay;
 $('btnTestShot').onclick = testShot;
-$('btnReplayEnv').onclick = () => { loadReplayEnv(); toast('已刷新串口与软件探测结果'); };
+$('btnReplayEnv').onclick = () => { loadReplayEnv(true); toast('已刷新串口与软件探测结果'); };
 
 /* ---------------- 复习笔记事件 ---------------- */
 document.querySelectorAll('#topTabs .tab').forEach((btn) => {
@@ -3394,9 +3544,21 @@ $('btnOpenWork').onclick = () => {
 };
 
 $('btnQuit').onclick = async () => {
-  if ((state.running || rstate.running || noteState.running) &&
-      !confirm('还有任务在运行，确定退出吗？')) return;
-  await api('/api/shutdown', { method: 'POST' }).catch(() => {});
+  const busy = state.running || rstate.running || noteState.running;
+  if (busy && !confirm('还有任务在运行，确定退出吗？')) return;
+  if (importing) return toast('材料正在导入，请稍候');
+  if (!await materialSave && !confirm('材料顺序保存失败，确定退出吗？')) return;
+  const shutdown = confirmed => api('/api/shutdown', {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({confirmed}),
+  });
+  try {
+    const result = await shutdown(!!busy);
+    if (result.confirm_running) {
+      if (!confirm('后台仍有任务在运行，退出会中断任务。确定退出吗？')) return;
+      await shutdown(true);
+    }
+  }
+  catch (e) { return toast('无法连接后台，请检查程序是否已退出'); }
   document.body.innerHTML =
     '<div style="display:grid;place-items:center;height:100vh;color:#8493ad;font-family:sans-serif">' +
     '软件已退出，可以关闭这个窗口了</div>';
@@ -3408,7 +3570,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('beforeunload', (e) => {
-  if (state.running || rstate.running) { e.preventDefault(); e.returnValue = ''; }
+  if (state.running || rstate.running || importing) { e.preventDefault(); e.returnValue = ''; }
 });
 
 boot();

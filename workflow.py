@@ -6,7 +6,7 @@ import tempfile
 
 
 HOST_REPORT = """
-按材料分析的顺序总览文件、逐张核对原图、最后读取数据。先列出章节计划和对应证据，随后给出完整正文。教师模板优先，遵循其章节顺序、标题层级、表格字段、评分项和图表编号。忽略模板封面、个人栏、提示语和示例数据。缺失必做数据列入 notes，禁止编造。课程规则仅用于内容与证据要求。宿主统一处理封面、Word、绘图、分页与 PDF，不写排版脚本、不读封面、不输出个人信息。只返回一个 JSON 对象，不写文件、不要代码围栏、不要 DONE。字段示例（按需增删块）：
+按材料读取顺序逐项核对，遇到图片时查看原图并参考用户填写的用途。模板组只供排版与结构参考。先列出章节计划和对应证据，随后给出完整正文。教师模板优先，遵循其章节顺序、标题层级、表格字段、评分项和图表编号。忽略模板封面、个人栏、提示语和示例数据。缺失必做数据列入 notes，禁止编造。课程规则仅用于内容与证据要求。宿主统一处理封面、Word、绘图、分页与 PDF，不写排版脚本、不读封面、不输出个人信息。只返回一个 JSON 对象，不写文件、不要代码围栏、不要 DONE。字段示例（按需增删块）：
 {"plan":[{"章节":"一、实验目的","证据":["材料/记录.txt"],"图表":[],"缺项":[]}],"blocks":[{"type":"heading","level":1,"text":"一、实验目的"},{"type":"paragraph","text":"完整正文"},{"type":"equation","text":"R = U/I"},{"type":"table","id":"t1","caption":"表1 测量值","rows":[["U/V","I/mA"],[1,2],[2,4]]},{"type":"chart","source":"t1","x":0,"y":1,"log_x":false,"caption":"图1 伏安特性"},{"type":"image","path":"材料/原图.png","caption":"图2 图题"}],"notes":"制作说明及任务核对","figures":"Markdown 图片证据笔记"}
 公式使用可直接阅读的 Unicode 线性数学式。标题 level 可取 1 或 2。需要曲线时引用前面表格 id 和从 0 开始的列号，首行写变量和单位，数值列仅填数值，对数横轴要求正数。图片使用清单原始路径，正文引用图号。未成功读取关键材料时在 notes 中明确说明。以上示例不能作为实验事实。
 """
@@ -38,10 +38,7 @@ def layout_profile(course: str) -> dict:
 
 
 def ordered_records(records):
-    return sorted(
-        list(records or []),
-        key=lambda m: (int(m.get("order", 0) or 0), str(m.get("name", "")).lower()),
-    )
+    return sorted(records or [], key=lambda m: int(m.get("order") or 0))
 
 
 def choose(courses, match, t, opts):
@@ -83,7 +80,7 @@ def prompt(t, opts, config, driver, course, target, outline):
         text = t.mat_dir / "粘贴的实验内容.md"
         text.write_text(opts["paste_text"], "utf-8")
         records.append(
-            dict(kind="本次粘贴材料", path=text.relative_to(t.path).as_posix())
+            dict(kind="本次粘贴材料", role="extra", order=len(records), path=text.relative_to(t.path).as_posix())
         )
     data = {
         "课程": t.info.get("course"),

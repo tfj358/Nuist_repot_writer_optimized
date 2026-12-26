@@ -99,10 +99,13 @@
           <span>任课教师</span>
           <input id="fTeacher" placeholder="例：王老师" autocomplete="off">
         </label>
-        <label class="field">
-          <span>实验日期</span>
-          <input id="fDate" type="date">
-        </label>
+        <div class="field">
+          <span><label for="fDate">实验日期</label></span>
+          <div class="date-field">
+            <input id="fDate" type="text" placeholder="年-月-日" maxlength="14" autocomplete="off">
+            <input id="datePicker" aria-label="从日历选择实验日期" type="date">
+          </div>
+        </div>
         <div class="field wide">
           <span>封面模板 <i class="opt">可选</i></span>
           <div class="tpl-row">
@@ -130,7 +133,7 @@
     </section>
 
     <!-- 2 材料 -->
-    <section class="card disabled" id="card2">
+    <section class="card" id="card2">
       <div class="card-head">
         <h2><span class="num">2</span> 实验内容材料</h2>
         <span class="card-tip">PDF / 图片 / DOCX / Markdown / 纯文本都行</span>
@@ -177,8 +180,9 @@
         <button class="btn ghost tiny" data-material-preset="report">实验报告</button>
         <button class="btn ghost tiny" data-material-preset="engineering">工程制图</button>
         <button class="btn ghost tiny" data-material-preset="data">数据优先</button>
-        <span class="muted small material-orderhint">可拖动材料，也可给图片填写用途</span>
+        <span class="muted small material-orderhint">组标题可调顺序，文件可拖入其他组</span>
       </div>
+      <div id="orderStatus" class="muted small" role="status"></div>
       <ul class="mats" id="matList"></ul>
       <div class="warn-line" id="matWarn" hidden></div>
     </section>

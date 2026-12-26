@@ -1079,6 +1079,11 @@ def default_material_role(entry: dict) -> str:
     suffix = Path(str((entry or {}).get("path") or "")).suffix.lower()
     if kind == "图片" or suffix in IMG_EXT:
         return "image"
+    name = Path(str(entry.get("path", ""))).stem
+    if re.search(r"任务书|指导书|实验要求|评分标准", name):
+        return "task"
+    if "模板" in name:
+        return "template"
     if kind in ("文本", "Markdown") or suffix in TEXT_EXT or suffix in ENG_TEXT_EXT:
         return "data"
     if kind in ("PDF", "Word", "PPT"):
@@ -1086,81 +1091,71 @@ def default_material_role(entry: dict) -> str:
     return "extra"
 
 
-def normalize_materials(t: "Task") -> list:
-    """Backfill ordering metadata while preserving old task JSON fields."""
-    if t.is_note:
-        return list(t.materials)
-    changed = False
-    for index, entry in enumerate(t.materials):
-        if not isinstance(entry, dict):
-            continue
-        role = entry.get("role")
-        if role not in MATERIAL_ROLE_ORDER:
-            entry["role"] = default_material_role(entry)
-            changed = True
-        try:
-            order = int(entry.get("order"))
-        except (TypeError, ValueError):
-            entry["order"] = index
-            changed = True
-        if "image_hint" not in entry:
-            entry["image_hint"] = ""
-            changed = True
-    return sorted(
-        [m for m in t.materials if isinstance(m, dict)],
-        key=lambda m: (int(m.get("order", 0)), str(m.get("name", "")).lower()),
-    )
+MATERIAL_PRESETS = {
+    "report": MATERIAL_ROLE_ORDER,
+    "engineering": ("task", "template", "image", "extra", "data"),
+    "data": ("task", "data", "image", "template", "extra"),
+}
+
+
+def valid_groups(groups):
+    return (isinstance(groups, (list, tuple)) and len(groups) == len(MATERIAL_ROLE_ORDER)
+            and all(key in groups for key in MATERIAL_ROLE_ORDER))
 
 
 def ordered_materials(t: "Task") -> list:
-    return normalize_materials(t)
-
-
-def apply_material_order(t: "Task", items: list) -> list:
-    """Persist the user-selected five-group order and image hints."""
-    by_path = {str(m.get("path")): m for m in t.materials if isinstance(m, dict)}
-    seen = set()
-    for index, item in enumerate(items or []):
-        if not isinstance(item, dict):
-            continue
-        path = str(item.get("path") or "")
-        material = by_path.get(path)
-        if not material or path in seen:
-            continue
-        role = str(item.get("role") or material.get("role") or default_material_role(material))
+    """The array preserves legacy order. Never mutate a task while viewing it."""
+    if t.is_note:
+        return list(t.materials)
+    rows = []
+    for item in t.materials:
+        role = item.get("role")
         if role not in MATERIAL_ROLE_ORDER:
-            role = default_material_role(material)
-        material["role"] = role
-        material["order"] = index
-        if material.get("kind") == "图片" or Path(path).suffix.lower() in IMG_EXT:
-            material["image_hint"] = str(item.get("image_hint") or "").strip()[:200]
-        seen.add(path)
-    # Keep newly added or omitted legacy materials after the submitted list.
-    tail = [m for m in t.materials if isinstance(m, dict) and str(m.get("path")) not in seen]
-    start = len(seen)
-    for offset, material in enumerate(tail):
-        material.setdefault("role", default_material_role(material))
-        material.setdefault("image_hint", "")
-        material["order"] = start + offset
+            role = default_material_role(item)
+        row = dict(item, role=role)
+        if Path(item["path"]).suffix.lower() in IMG_EXT:
+            row.setdefault("image_hint", "")
+        else:
+            row.pop("image_hint", None)
+        rows.append(row)
+    if t.material_groups:
+        rows.sort(key=lambda m: t.material_groups.index(m["role"]))
+    for i, row in enumerate(rows):
+        row["order"] = i
+    return rows
+
+
+def apply_material_order(t: "Task", items: list, groups=None) -> list:
+    if t.is_note or not isinstance(items, list):
+        raise ValueError("只支持实验报告材料列表")
+    if groups is not None and not valid_groups(groups):
+        raise ValueError("请完整排列五个材料组")
+    by_path = {m["path"]: m for m in ordered_materials(t)}
+    result = []
+    for entry in items:
+        row = by_path.pop(entry.get("path"), None) if isinstance(entry, dict) else None
+        if row is None:
+            raise ValueError("材料列表已变化，请重新载入任务")
+        role = entry.get("role", row["role"])
+        if role not in MATERIAL_ROLE_ORDER:
+            raise ValueError("未知材料组")
+        row["role"] = role
+        if "image_hint" in row and "image_hint" in entry:
+            row["image_hint"] = str(entry["image_hint"] or "").strip()[:200]
+        result.append(row)
+    result.extend(by_path.values())
+    if groups is None:
+        groups = list(dict.fromkeys([m["role"] for m in result] + list(MATERIAL_ROLE_ORDER)))
+    t.material_groups = list(groups)
+    t.materials = result
     t.materials = ordered_materials(t)
     return t.materials
 
 
 def apply_material_preset(t: "Task", preset: str) -> list:
-    """Apply a stable order preset without changing uploaded files."""
-    groups = {
-        "report": ("task", "template", "image", "data", "extra"),
-        "engineering": ("task", "template", "image", "extra", "data"),
-        "data": ("task", "data", "image", "template", "extra"),
-    }
-    sequence = groups.get(str(preset or "report"), groups["report"])
-    mats = ordered_materials(t)
-    ranked = {role: index for index, role in enumerate(sequence)}
-    mats.sort(key=lambda m: (ranked.get(m.get("role"), len(sequence)), int(m.get("order", 0))))
-    for index, material in enumerate(mats):
-        material["order"] = index
-    t.materials = mats
-    return t.materials
+    if preset not in MATERIAL_PRESETS:
+        raise ValueError("未知材料预设")
+    return apply_material_order(t, [], MATERIAL_PRESETS[preset])
 
 
 def match_course(text: str):
@@ -1508,10 +1503,10 @@ def cover_title(course: str, title: str) -> str:
 def norm_date(s: str) -> str:
     s = (s or "").strip()
     if not s:
-        return datetime.now().strftime("%Y 年 %m 月 %d 日")
-    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
+        return ""
+    m = re.fullmatch(r"(\d{4})\s*[-./年]\s*(\d{1,2})\s*[-./月]\s*(\d{1,2})\s*日?", s)
     if m:
-        return f"{int(m.group(1))} 年 {int(m.group(2))} 月 {int(m.group(3))} 日"
+        return "-".join(part.zfill(2) for part in m.groups())
     return s
 
 
@@ -1689,6 +1684,8 @@ def fill_template_cover(tpl_path: Path, info: dict, mapping: dict, out_path: Pat
     doc = docx.Document(str(tpl_path))
     for field, loc in (mapping or {}).items():
         value = (info.get(field) or "").strip()
+        if field == "date" and value:
+            value = norm_date(value)
         if not value or not isinstance(loc, dict):
             continue
         try:
@@ -2176,6 +2173,7 @@ class Task:
         self.info = info
         self.kind = kind if kind in ("report", "notes") else "report"
         self.opts = {}               # {outname, course_key, export_pdf, extra}
+        self.material_groups = None  # 未分组的历史报告保持原始顺序
         self.materials = []          # [{name, path(rel), kind, size, text, note, pages, images, role}]
         self.template = None         # 教师提供的实验报告模板（可选）
         self.start_lock = threading.Lock()
@@ -2250,12 +2248,15 @@ class Task:
             d.mkdir(parents=True, exist_ok=True)
 
     # -- 持久化
-    def save(self):
+    def save(self, *, strict=False):
+        if self.material_groups:
+            self.materials = ordered_materials(self)
         data = {
             "id": self.id, "info": self.info, "created": self.created,
             "kind": self.kind,
             "opts": self.opts,
             "materials": self.materials,
+            "material_groups": self.material_groups,
             "template": self.template,
             "review": self.review,
             "last_usage": self.last_usage,
@@ -2265,9 +2266,16 @@ class Task:
             "cover_map": self.cover_map,
         }
         try:
-            (self.path / "task.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+            tmp = self.path / (".task-" + uuid.uuid4().hex + ".tmp")
+            try:
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+                tmp.replace(self.path / "task.json")
+            finally:
+                tmp.unlink(missing_ok=True)
         except Exception:
             log("task.json 写入失败\n" + traceback.format_exc())
+            if strict:
+                raise
 
     @classmethod
     def load(cls, path: Path) -> "Task | None":
@@ -2282,6 +2290,8 @@ class Task:
                 kind=data.get("kind") or "report")
         t.opts = data.get("opts") or {}
         t.materials = data.get("materials") or []
+        if not t.is_note and valid_groups(data.get("material_groups")):
+            t.material_groups = data["material_groups"]
         t.template = data.get("template") or None
         t.review = data.get("review") or {}
         t.last_usage = data.get("last_usage") or {}
@@ -2648,7 +2658,9 @@ class Task:
                       and not self.is_note else None),
             "cover_template": self.cover_template or None,
             "materials": materials,
+            "material_groups": self.material_groups,
             "template": self.template,
+            "has_log": (self.path / "运行记录.log").is_file(),
             "files": files,
             "note_dir": str(self.note_dir) if self.is_note else None,
             "progress": self.progress(),
@@ -2681,6 +2693,8 @@ def new_task(info: dict, kind: str = "report") -> Task:
     path.mkdir(parents=True, exist_ok=True)
     tid = path.name
     t = Task(tid, path, dict(info), kind=kind)
+    if not t.is_note:
+        t.material_groups = list(MATERIAL_ROLE_ORDER)
     t.init_dirs()
     t.save()
     with INDEX_LOCK:
@@ -3035,7 +3049,7 @@ def _analyze_entry(t: Task, dst: Path, entry: dict, warn: list, orig_parent: Pat
                   f"$d=$p.Presentations.Open('{str(dst)}',$true,$false,$false); "
                   f"$d.SaveAs('{str(out)}',24); $d.Close(); $p.Quit()")
             subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                           timeout=120, capture_output=True)
+                           timeout=120, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if out.exists():
                 text, slides, used, imgs, range_warn = extract_pptx(out, t, extract_range)
                 entry["pages"] = slides
@@ -3098,9 +3112,6 @@ def _ingest_loose_file(t: Task, f: Path, warn: list, depth: int = 0,
         "text": "",
         "pages": None,
         "images": [],
-        "role": default_material_role({"kind": kind, "path": dst.name}),
-        "order": len(t.materials),
-        "image_hint": "",
     }
     try:
         if ext in ARCHIVE_EXT and depth <= 3:
@@ -3471,7 +3482,7 @@ def convert_doc_to_docx(path: Path) -> Path | None:
     )
     try:
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                       timeout=120, capture_output=True)
+                       timeout=120, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         return None
     return out if out.exists() else None
@@ -3676,7 +3687,7 @@ def analyze_materials(t: Task):
             "image_hint": m.get("image_hint", ""),
             "pages": m.get("pages"),
             "note": m.get("note", ""),
-            "phase": m.get("read_phase") or ("data_last" if ext in TEXT_EXT or ext in ENG_TEXT_EXT else "document_overview"),
+            "phase": m["role"],
         }
         rows.append(row)
         if (ext in TEXT_EXT or ext in ENG_TEXT_EXT) and m.get("role") == "data":
@@ -3708,13 +3719,13 @@ def analyze_materials(t: Task):
         "rules": [
             "文件名和大标题只用于快速定位，不能单独作为实验事实",
             "每张图片必须先查看原图，确认内容、工况和可放置章节",
-            "数据记录组中的 Markdown/文本最后读取，主要用于补充数据、公式和用户建议；任务要求组中的文本按用户顺序优先读取",
+            "严格按序号读取，不因文件扩展名调整顺序。模板组仅作格式参考。",
             "与正文没有明确证据关系的图片放入附录或制作说明，不强行塞入正文",
         ],
     }
     out = t.mat_dir / "材料分析.json"
     out.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), "utf-8")
-    lines = ["# 材料分析（课程感知排序）", "", "## 用户指定读取顺序", "1. 按材料组和组内顺序读取文件名、文档标题和页数。", "2. 逐张查看图片，使用图片用途提示确认正文或附录位置。", "3. 只有数据记录组中的 Markdown/文本在最后接入数据、公式和建议。", "4. 基于上述结果写报告结构规划，再生成正文。", "", "## 文档总览"]
+    lines = ["# 材料分析（课程感知排序）", "", "## 用户指定读取顺序", "1. 按材料组和组内顺序读取文件名、文档标题和页数。", "2. 逐张查看图片，使用图片用途提示确认正文或附录位置。", "3. 以列表序号为准，数据记录按所在位置读取。", "4. 基于上述结果写报告结构规划，再生成正文。", "", "## 文档总览"]
     for r in rows:
         hints = "；".join(r["filename_title_hints"]) or "未提取到标题提示"
         lines.append(f"- {r['order']}. {r['file']} | {r['group']} | {r['kind']} | 标题提示：{hints} | 阶段：{r['phase']}")
@@ -3725,21 +3736,21 @@ def analyze_materials(t: Task):
             lines.append(f"- 图{i} `{item['file']}` | {item['role_hint']} | {item['placement_hint']}{hint} | 必须看原图")
     else:
         lines.append("- 未发现可直接登记的图片，模型仍需核对文档内嵌图与扫描页。")
-    lines += ["", "## 数据记录组中的 Markdown/文本（最后读取）"]
+    lines += ["", "## 数据记录组中的 Markdown/文本索引"]
     lines.extend([f"- `{p}`" for p in data_sources] or ["- 无"])
     (t.mat_dir / "材料分析.md").write_text("\n".join(lines) + "\n", "utf-8")
     return analysis
 
 
 def write_manifest(t: Task):
-    analyze_materials(t)
     if t.is_note:
         return write_note_manifest(t)
+    analyze_materials(t)
     lines = ["# 材料清单", "", f"任务：{t.info.get('course','')} / {t.info.get('title','')}",
              f"生成时间：{datetime.now():%Y-%m-%d %H:%M}", "",
              "| # | 文件 | 类型 | 大小 | 抽取内容 | 说明 |", "|---|---|---|---|---|---|"]
-    for i, m in enumerate(t.materials, 1):
-        lines.append(f"| {i} | {m['path']} | {m['kind']} | {m.get('size','')} | "
+    for i, m in enumerate(ordered_materials(t), 1):
+        lines.append(f"| {i} | {m['path']} | {MATERIAL_ROLE_LABELS[m['role']]} / {m['kind']} | {m.get('size','')} | "
                      f"{m.get('text') or '—'} | {m.get('note','')} |")
         for img in m.get("images") or []:
             lines.append(f"| | 　↳ {img['path']} | 图片 | | | {img.get('size','')} |")
@@ -4552,13 +4563,16 @@ def build_note_resume_prompt(t: Task, opts: dict, reason: str) -> str:
 def build_resume_prompt(t: Task, opts: dict, reason: str) -> str:
     """暂停后继续：沿用原 DSH 会话，只补充新增材料和继续要求。"""
     mat_lines = []
-    for m in t.materials:
+    for m in ordered_materials(t):
         bits = [m.get("kind", ""), m.get("size", "")]
         if m.get("note"):
             bits.append(m["note"])
         line = f"- `{m['path']}`（" + "，".join(b for b in bits if b) + "）"
         if m.get("text"):
             line += f"；文本副本：`{m['text']}`"
+        line += " · " + MATERIAL_ROLE_LABELS[m["role"]]
+        if m.get("image_hint"):
+            line += " · 图片用途 " + m["image_hint"]
         mat_lines.append(line)
     if not mat_lines:
         mat_lines = ["- （当前没有材料文件）"]
@@ -5023,10 +5037,9 @@ def _start_run(t, opts, resume):
     opts['token_budget'] = resources.budget(opts.get('token_budget', t.opts.get('token_budget', 0)))
     # Refresh the deterministic material map for old tasks as well as new ones.
     # It is intentionally created before any driver prompt is assembled.
-    try:
-        analyze_materials(t)
-    except Exception:
-        log("材料分析生成失败\n" + traceback.format_exc())
+    if not t.is_note:
+        t.materials = ordered_materials(t)
+        write_manifest(t)
     driver = driver_for(opts)
     label = DRIVER_LABELS[driver]
     model, effort = drivers.selection(driver, opts, dsh_home())
@@ -5389,7 +5402,7 @@ def decode_bytes(b: bytes) -> str:
 def kill_tree(pid: int):
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                       capture_output=True, timeout=30)
+                       capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         pass
 
@@ -5503,6 +5516,9 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p, q = unquote(u.path), parse_qs(u.query)
 
+        if p == '/api/instance':
+            return self._json(dict(app="ReportWriter", build=INSTANCE_ID, pid=os.getpid()))
+
         if p == '/api/models':
             driver = (q.get('driver') or ['dsh'])[0]
             if driver not in DRIVER_LABELS:
@@ -5521,6 +5537,7 @@ class Handler(BaseHTTPRequestHandler):
                 "dsh_permission_mode": permission_mode(),
                 "cover_history": load_cover_history(),
                 "courses": courses,
+                "material_presets": MATERIAL_PRESETS,
                 "skill_root": CONFIG["skill_root"],
                 "note_skill_root": str(CONFIG.get("note_skill_root") or ""),
                 "note_skill_ok": bool(note_skill_dir()),
@@ -5804,6 +5821,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(state)
 
         if p == "/api/shutdown":
+            request = self._json_body()
+            with INDEX_LOCK:
+                busy = any(task.run.state == "running" or
+                           (task._replay is not None and task._replay.state == "running")
+                           for task in TASK_INDEX.values())
+            if busy and request.get("confirmed") is not True:
+                return self._json({"ok": True, "confirm_running": True})
             threading.Thread(target=lambda: (time.sleep(0.4), os._exit(0)), daemon=True).start()
             return self._json({"ok": True})
 
@@ -5940,39 +5964,29 @@ class Handler(BaseHTTPRequestHandler):
             write_manifest(t)
             return self._json({"ok": True, "task": t.public()})
 
-        m = re.match(r"^/api/task/([^/]+)/materials/order$", p)
+        m = re.match(r"^/api/task/([^/]+)/materials/(order|preset)$", p)
         if m:
             t = get_task(m.group(1))
             if not t:
                 return self._err("任务不存在", 404)
-            if t.run.state == "running":
-                return self._err("任务正在运行中，暂时不能调整材料顺序")
+            if t.is_note:
+                return self._err("仅实验报告支持材料排序")
             body = self._json_body()
-            try:
-                apply_material_order(t, body.get("items") or [])
-                t.save()
-                write_manifest(t)
+            with t.start_lock:
+                if t.run.state == "running" or t.replay_state().state == "running":
+                    return self._err("运行期间暂时不能调整材料顺序")
+                previous = t.materials, t.material_groups
+                try:
+                    if m.group(2) == "order":
+                        apply_material_order(t, body.get("items"), body.get("groups"))
+                    else:
+                        apply_material_preset(t, body.get("preset"))
+                    write_manifest(t)
+                    t.save(strict=True)
+                except (ValueError, TypeError, OSError) as e:
+                    t.materials, t.material_groups = previous
+                    return self._err(f"材料顺序保存失败：{e}")
                 return self._json({"ok": True, "task": t.public()})
-            except Exception as e:
-                log("材料顺序保存失败\n" + traceback.format_exc())
-                return self._err(f"材料顺序保存失败：{e}", 400)
-
-        m = re.match(r"^/api/task/([^/]+)/materials/preset$", p)
-        if m:
-            t = get_task(m.group(1))
-            if not t:
-                return self._err("任务不存在", 404)
-            if t.run.state == "running":
-                return self._err("任务正在运行中，暂时不能调整材料顺序")
-            body = self._json_body()
-            try:
-                apply_material_preset(t, body.get("preset") or "report")
-                t.save()
-                write_manifest(t)
-                return self._json({"ok": True, "task": t.public()})
-            except Exception as e:
-                log("材料预设保存失败\n" + traceback.format_exc())
-                return self._err(f"材料预设保存失败：{e}", 400)
 
         m = re.match(r"^/api/task/([^/]+)/run$", p)
         if m:
@@ -6286,6 +6300,7 @@ def clean_info(info: dict) -> dict:
     out = {}
     for k in ("course", "title", "name", "cls", "sid", "teacher", "date"):
         out[k] = str(info.get(k) or "").strip()
+    out["date"] = norm_date(out["date"])
     # 封面校名样式：文字、字体、颜色（留空表示用 config.json 的默认值）
     out["school"] = str(info.get("school") or "").strip()[:60]
     font = str(info.get("school_font") or "").strip()
@@ -6323,15 +6338,49 @@ def parse_multipart(body: bytes, ctype: str):
 
 
 # ---------------------------------------------------------------- 启动
-def free_port(start: int) -> int:
-    for port in range(start, start + 40):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
+def instance_id():
+    # Frozen at startup so an older backend cannot impersonate newly installed code.
+    digest = hashlib.sha256(str(ROOT).casefold().encode())
+    for path in sorted(ROOT.glob("*.py")):
+        if not path.name.startswith("test_"):
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+INSTANCE_ID = instance_id()
+
+
+class LocalServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    request_queue_size = 32
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_or_reuse(start):
+    """Bind once, without the probe/bind race. Only reuse our own matching build."""
+    import http.client
+    for port in range(start, min(65536, start + 40)):
+        try:
+            srv = LocalServer(("127.0.0.1", port), Handler)
+            return srv, srv.server_port
+        except OSError:
+            pass
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.8)
+        try:
+            conn.request("GET", "/api/instance")
+            reply = conn.getresponse()
+            if reply.status == 200:
+                info = json.loads(reply.read(1024))
+                if isinstance(info, dict) and info.get("app") == "ReportWriter" and info.get("build") == INSTANCE_ID:
+                    return None, port
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
     raise RuntimeError("找不到可用端口")
 
 
@@ -6354,10 +6403,13 @@ def open_window(url: str):
 
 def main():
     load_config()
-    start_skill_update_check()
-    port = free_port(int(CONFIG.get("port") or 8791))
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv, port = bind_or_reuse(int(CONFIG.get("port") or 8791))
     url = f"http://127.0.0.1:{port}/"
+    if srv is None:
+        if CONFIG.get("open_browser", True):
+            open_window(url)
+        return
+    start_skill_update_check()
     log(f"启动 http://127.0.0.1:{port}")
     print(url, flush=True)
     if CONFIG.get("open_browser", True):
@@ -6366,6 +6418,8 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.server_close()
 
 
 if __name__ == "__main__":
