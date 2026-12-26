@@ -279,6 +279,11 @@ if ($pypdfProbe.Code -eq 0) {
     }
 }
 
+# 离线安装绘图依赖
+$plotInstall = Invoke-Native $Python (@($PyArgs) + @((Join-Path $Root 'tools/install_plot.py')))
+if ($plotInstall.Code -eq 0) { Ok $plotInstall.Text }
+else { Warn "绘图组件不可用：$($plotInstall.Text)" }
+
 # ---------- 5. 选择工作区 ----------
 Step '选择工作区'
 $DefaultWork = Expand-Path $cfg['work_root']

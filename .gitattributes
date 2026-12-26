@@ -7,3 +7,5 @@
 *.exe binary
 *.docx binary
 *.pdf binary
+
+*.whl binary

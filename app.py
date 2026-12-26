@@ -195,6 +195,9 @@ def load_config():
         CONFIG[key] = str(p)
     if CONFIG['vendor'] not in sys.path:
         sys.path.insert(0, CONFIG['vendor'])
+    plot_dir = bundled_plot_dir(CONFIG['vendor'])
+    if plot_dir and plot_dir not in sys.path:
+        sys.path.append(plot_dir)
     TASKS = Path(CONFIG["work_root"])
     TASKS.mkdir(parents=True, exist_ok=True)
     # 配的路径不存在（或干脆留空）就自动探测一下，别人 clone 下来不用先改两处
@@ -468,6 +471,15 @@ def find_codex() -> str:
     return ""
 
 
+def bundled_plot_dir(vendor):
+    import sysconfig
+    path = Path(vendor) / 'plot312'
+    if (sys.implementation.cache_tag == 'cpython-312' and sysconfig.get_platform() == 'win-amd64'
+            and (path / 'matplotlib' / '__init__.py').is_file()):
+        return str(path)
+    return None
+
+
 def runner_environment(driver: str, perm: str, api_key: str = "") -> dict:
     # 不把当前桌面会话的管道、会话 ID 或沙箱状态带进独立任务。
     keep = {"DSH_HOME", "CODEX_HOME", "CODEX_API_KEY"}
@@ -477,6 +489,10 @@ def runner_environment(driver: str, perm: str, api_key: str = "") -> dict:
     vendor = str(CONFIG.get("vendor") or "")
     if vendor:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (vendor, env.get("PYTHONPATH"))))
+        plot_dir = bundled_plot_dir(vendor)
+        if plot_dir:
+            env["PYTHONPATH"] += os.pathsep + plot_dir
+            env.setdefault("MPLBACKEND", "Agg")
     if driver == "dsh":
         env["DSH_PERMISSION_MODE"] = perm
         if api_key:
