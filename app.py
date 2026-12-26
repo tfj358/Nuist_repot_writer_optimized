@@ -5774,7 +5774,9 @@ class Handler(BaseHTTPRequestHandler):
             task = get_task(tid) if tid else None
             if task is None:
                 return self.route_post()
-            if not task.start_lock.acquire(blocking=False):
+            # A prior response may already have reached the browser while the request
+            # thread is still releasing this lock. Check the revision after waiting.
+            if not task.start_lock.acquire(timeout=1.5):
                 return self._err('当前任务正在处理其他操作，请稍后重试', 409)
             try:
                 if task.run.state == 'running' or (task._replay and task._replay.state == 'running'):
@@ -5908,9 +5910,12 @@ class Handler(BaseHTTPRequestHandler):
             if not t.is_note:
                 return self._err("只有复习笔记任务支持章节选择")
             with t.start_lock:
+                before = t.material_version()
                 if t.run.state != "running":
                     fix_shared_extractions(t)
-                return self._json({"ok": True, "chapters": note_chapter_candidates(t)})
+                result = dict(ok=True, chapters=note_chapter_candidates(t),
+                              before=before, after=t.material_version())
+            return self._json(result)
 
         m = re.match(r"^/api/task/([^/]+)/replay/env$", p)
         if m:

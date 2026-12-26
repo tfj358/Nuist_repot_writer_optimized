@@ -197,6 +197,30 @@ class Update10(unittest.TestCase):
         app.validate_delivery(t)
         self.assertEqual(t.review['content']['status'], 'unverified')
 
+    def test_start_after_short_chapter_read(self):
+        t = app.Task('draft', self.root / 'draft', {'course':'Test'}, 'notes')
+        t.init_dirs()
+        t.save()
+        with patch.object(app, 'TASK_INDEX', {t.id:t}):
+            server = app.LocalServer(('127.0.0.1', 0), app.Handler)
+            self.addCleanup(server.server_close)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            url = f'http://127.0.0.1:{server.server_port}/api/note/task'
+            request = Request(url, json.dumps(dict(taskId=t.id, info=dict(course='After'))).encode(),
+                              {'X-Material-Version': t.material_version()})
+            locked = threading.Event()
+            def brief_read():
+                with t.start_lock:
+                    locked.set()
+                    threading.Event().wait(0.2)
+            worker = threading.Thread(target=brief_read)
+            worker.start()
+            self.assertTrue(locked.wait(2))
+            with urlopen(request, timeout=5) as r:
+                self.assertEqual(json.load(r)['task']['info']['course'], 'After')
+            worker.join()
+
     def test_history_paging_and_stale_window(self):
         t = self.task
         t.save()

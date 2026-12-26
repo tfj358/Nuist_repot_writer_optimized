@@ -1886,8 +1886,10 @@ async function loadNoteChapters() {
   try {
     const d = await api(`/api/task/${noteState.taskId}/chapters`);
     if (seq !== noteState.chapterSeq || expectedTask !== noteState.taskId) return;
+    if (d.before && d.after && versions.get(expectedTask) === d.before)
+      versions.set(expectedTask, d.after);
     noteState.savedChapters = null;
-    renderNoteChapters(d.chapters || [], preferred);
+    renderNoteChapters(d.chapters || [], noteState.chaptersTouched ? collectNoteChapters() : preferred);
   } catch (e) {
     if (seq === noteState.chapterSeq) {
       setNoteChapterState();
@@ -1939,7 +1941,9 @@ async function noteEnsureTask() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ taskId: noteState.taskId, info }),
     });
-    applyNoteTask(data.task, false);
+    // Saving course metadata doesn't change the chapter list. Reloading it
+    // here competes with the following upload/run and can reset a selection.
+    noteState.taskId = data.task.id;
     return noteState.taskId;
   } catch (e) {
     toast(`创建笔记任务失败：${e.message}`);
@@ -1985,6 +1989,7 @@ function applyNoteTask(task, syncFields = true) {
   if (hasCourseware) {
     loadNoteChapters();
   } else {
+    ++noteState.chapterSeq;
     renderNoteChapters([], null);
   }
   setNoteUsage((task.run && task.run.usage) || null);

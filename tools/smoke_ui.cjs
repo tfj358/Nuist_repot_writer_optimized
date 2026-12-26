@@ -63,6 +63,8 @@ const path = require('node:path');
     await page.click('#newBlank');
     await page.fill('#nCourse','New');
     await page.keyboard.press('Control+Enter');
+    let chapterReads = 0;
+    page.on('request', r => { if (r.url().endsWith('/chapters')) chapterReads++; });
     let first = true;
     await page.route('**/api/note/task', async r=>{
       if(first) {first=false;await new Promise(resolve=>setTimeout(resolve,400));}
@@ -78,8 +80,10 @@ const path = require('node:path');
     await page.fill('#nChapterCustom','');
     await page.uncheck('#nContent');
     await page.uncheck('#nPdf');
+    const beforeRun = chapterReads;
     await page.keyboard.press('Control+Enter');
     await page.waitForSelector('#nResult');
+    assert.equal(chapterReads, beforeRun, 'Starting notes must not re-read chapters');
     assert.equal(runs.length,2);
     assert.deepEqual(runs[1].chapters,['第一章 绪论']);
     assert.deepEqual(errors,[]);
