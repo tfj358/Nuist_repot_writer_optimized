@@ -19,6 +19,8 @@ def save(path, data):
 def options(opts, previous):
     out = {}
     for key, values in [
+        ("cover_mode", ("自动","独立封面","首页题头")),
+        ("lab_mode", ("自动","仅设计图","关闭")),
         ("strategy", ("均衡", "节省 Token", "质量优先", "自定义")),
         ("detail", ("标准", "精简", "详细", "跟随模板")),
         ("content_rounds", (1, 2)),
@@ -85,6 +87,12 @@ def finish(task, report):
         return
     content = report.get("content", {})
     lines = ["# 验收说明", report.get("message", ""), content.get("message", "")]
+    if report.get("preflight"):
+        lines.extend("- "+k+" · "+str(v) for k,v in report["preflight"].items())
+    if content.get("requirements"):
+        lines.extend("- "+r["item"]+" · "+r["evidence"] for r in content["requirements"])
+    if report.get("photos",{}).get("skipped_embedded"):
+        lines.append("未送独立复核的未引用内嵌图 "+str(len(report["photos"]["skipped_embedded"]))+" 张。")
     for row in content.get("recheck") or content.get("checks", []):
         if row["status"] != "pass":
             lines.append("- " + row["item"] + " · " + row["evidence"])
@@ -184,7 +192,7 @@ def evidence(task, checks):
                     status="unknown",
                     category="missing",
                     item="【材料缺失】" + item,
-                    evidence=str(row.get("basis") or "未提供有效记录"),
+                    evidence=str(row.get("basis") or row.get("value") or "未提供有效记录"),
                 )
             )
         elif "factor" in row:
@@ -213,6 +221,10 @@ def summary(task):
     info = [str(len(task.materials)) + " 份材料"]
     if task.is_note:
         return " · ".join(info)
+    import labtools
+    if task.template and str(task.template.get('path','')).lower().endswith('.pdf'):
+        info.append('PDF 首页题头' if labtools.inline_title(task) else 'PDF 参考＋独立封面')
+    if labtools.discover("vsim"):info.append("已检测到 ModelSim")
     if task.cover_template and (task.path / task.cover_template).is_file():
         try:
             path = task.path / task.cover_template

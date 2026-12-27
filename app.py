@@ -3926,7 +3926,9 @@ def build_prompt(t: Task, opts: dict) -> str:
     course = workflow.choose(COURSES, match_course, t, opts)
     t.selected_course = course.get("key", "default")
     prompt = workflow.prompt(t, opts, CONFIG, driver_for(opts), course, out_docx(t, opts), _write_docx_template_outline)
-    return prompt + '\n' + scan_manifest(t)
+    import labtools
+    prompt += '\n' + scan_manifest(t) + labtools.prepare(t,opts)
+    return labtools.attach(t,prompt) if driver_for(opts)=='codex' else prompt
 
 
 def stage_note_skill(t: Task) -> Path | None:
@@ -4996,6 +4998,10 @@ def validate_delivery(t):
 def input_version(t):
     digest = hashlib.sha256(t.material_version().encode())
     digest.update(json.dumps([t.opts.get(k, '') for k in ('course_key','extra','paste_text','chapters')], sort_keys=True).encode())
+    # Preserve hashes for legacy tasks that have no update-13 settings.
+    for key in ('lab_mode','cover_mode'):
+        if t.opts.get(key) and t.opts[key]!='自动':
+            digest.update((key+'='+t.opts[key]).encode())
     if not t.is_note and t.cover_path.is_file():
         digest.update(pdf_review.file_version(t.cover_path))
     for entry in [*t.materials, t.template or {}]:
@@ -5481,8 +5487,13 @@ def _start_run(t, opts, resume):
         except Exception as exc:
             t.preflight={'提示':'封面预检未完成'}
             t.run.add('app',str(t.preflight))
+    if not t.is_note and getattr(t,'lab',None):
+        t.run.add('app','实验工具 · '+t.lab[1]['status'])
     if driver == 'codex':
         cmd = codex_launch_command(executable, t.path, perm)
+        if not t.is_note and not resume:
+            for path in getattr(t,'writing_images',[]):
+                cmd[-1:-1]=['--image',str(path)]
     elif driver == 'workbuddy':
         cmd = wb[0]
     else:

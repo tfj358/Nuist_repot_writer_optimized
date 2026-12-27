@@ -36,10 +36,19 @@ def render(pdf, folder, *, mask_cover=False, numbers=None):
     for index, path in enumerate(pages):
         with Image.open(path) as image:
             image.load()
+            if mask_cover == -1 and index==0:
+                # Inline template title and personal fields are not evidence.
+                preview=image.copy()
+                # End the mask in whitespace so it never bisects a line of body text.
+                gray=image.convert('L')
+                cutoff=next((y for y in range(image.height//4,image.height//2)
+                             if gray.crop((0,y,image.width,y+2)).getextrema()[0]>242), image.height//2)
+                top=image.crop((0,0,image.width,cutoff))
+                preview.paste(top.resize((18,6)).resize(top.size),(0,0))
             if index < int(mask_cover):
                 # Preserve large layout blocks without exposing cover text to the vision tool.
                 preview = image.resize((24, 32)).resize(image.size)
-        if index < int(mask_cover):
+        if index < int(mask_cover) or (mask_cover==-1 and index==0):
             preview.save(path)
     return pages
 
@@ -191,7 +200,7 @@ def reusable_pages(initial, current, first):
 def inspect_pages(pages, ask, stage, label, *, notes=False, findings=None, reused=()):
     context = ('这是复习笔记，首页含封面和目录，目录可能跨页。模板采用无页码的章节目录，章节和附录各自另起一页，'
                '允许章末留白。检查章节标题、表格、公式、插图和附录。'
-               if notes else '开头的模糊页为封面，仅查整体布局，忽略模糊。')
+               if notes else '首页顶部或独立封面可能有隐私遮罩。遮罩区域忽略模糊、文字与留白，只检查可见正文。')
     if findings is None:
         findings = {}
     findings.update({page.name: 'PASS' if page.name in reused else 'UNVERIFIED' for page in pages})
@@ -239,6 +248,8 @@ def publish_pair(candidate, target, folder):
 def body_boundary(nodes, legacy_break=False):
     marks = [i for i, node in enumerate(nodes)
              if node.xpath('./w:pPr/w:sectPr')]
+    if not marks and len(nodes)>1 and nodes[1].xpath('./w:bookmarkStart[@w:name="RWTitleEnd"]'):
+        return 1
     if len(marks) == 1:
         return marks[0]
     if marks and nodes[marks[-1]].xpath('./w:bookmarkStart[@w:name="RWCoverEnd"]'):
@@ -353,9 +364,14 @@ def review(target, work, ask, stage, export, report, canceled, *, notes=False):
 
     folder = Path(tempfile.mkdtemp(prefix='review-', dir=work))
     covers = 0 if notes else report.get('cover_pages', 1)
+    inline=False
     if not notes and not covers:
+        from docx import Document
+        inline=bool(Document(target).element.body.xpath('./w:p[2]/w:bookmarkStart[@w:name="RWTitleEnd"]'))
+    if inline:suffix='，首页个人栏已遮蔽'
+    if not notes and not covers and not inline:
         raise ValueError('无法确认封面页数，未发送报告页图')
-    initial = render(target.with_suffix('.pdf'), folder / 'initial', mask_cover=covers)
+    initial = render(target.with_suffix('.pdf'), folder / 'initial', mask_cover=-1 if inline else covers)
     compress(initial,report.get('strategy'))
     first = report['initial'] = {}
     inspect_pages(initial, ask, stage, '复核', notes=notes, findings=first)
@@ -366,9 +382,16 @@ def review(target, work, ask, stage, export, report, canceled, *, notes=False):
         return
     skipped={k:v for k,v in issues.items() if 'UNVERIFIED' in v.upper() or k in {p.name for p in initial[:covers]} or '曲线语义' in v}
     issues={k:v for k,v in issues.items() if k not in skipped}
+    # A page-spacing edit cannot repair missing math atoms. Preserve these
+    # findings explicitly rather than spending a request on a known no-op.
+    import re
+    for page,problem in list(issues.items()):
+        if (re.search(r'LaTeX|公式源码|上下标|下标|反相横线|转义命令',problem,re.I)
+                and not re.search(r'跨页|表宽|段距|行距|分页|空白页|留白|断行',problem)):
+            skipped[page]=issues.pop(page)
     report['pending_pages']=skipped
     if not issues:
-        report.update(status='manual', message='封面或页面需人工确认，已保留初稿')
+        report.update(status='manual', message='存在需人工确认的页面，保留已验收的修改')
         return
     stage('正在修订排版')
     edit = folder / 'edit'
@@ -394,7 +417,7 @@ def review(target, work, ask, stage, export, report, canceled, *, notes=False):
         raise RuntimeError('修订版 PDF 导出失败，保留初稿')
     if not notes and exported.get('cover_pages', covers) != covers:
         raise ValueError('封面范围发生变化，保留原稿')
-    pages = render(candidate.with_suffix('.pdf'), folder / 'recheck', mask_cover=covers)
+    pages = render(candidate.with_suffix('.pdf'), folder / 'recheck', mask_cover=-1 if inline else covers)
     compress(pages,report.get('strategy'))
     final = report['recheck'] = {}
     reused = report['reused_pages'] = reusable_pages(initial, pages, first)

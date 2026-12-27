@@ -109,6 +109,13 @@ def node(tag, *kids):
 
 
 def formula(s):
+    s = s.strip().strip("$").replace("\\ ","\u2009").replace("\\!","")
+    s = re.sub(r"\\(?:qquad|quad)\b","    ",s).replace(r"\,","\u2009").replace(r"\;"," ")
+    s = s.replace(r"\left(", "(").replace(r"\right)",")")
+    s = re.sub(r"\\(?:dfrac|tfrac)\b",r"\\frac",s)
+    # Our plain-text protocol permits T_CP, f_clk and T_循环 as single indices.
+    s = re.sub(r"_([A-Za-z][A-Za-z0-9]+|循环|输入|输出|周期|平均|最大|最小)", r"_{\1}", s)
+    s = re.sub(r"([A-Za-z])[\u0305\u0304]",r"\\overline{\1}",s)
     s = re.sub(
         "[₀₁₂₃₄₅₆₇₈₉ᵢₒ₊₋ₜᵣ]+",
         lambda m: "_{" + unicodedata.normalize("NFKC", m[0]) + "}",
@@ -125,9 +132,20 @@ def formula(s):
         )
     )
 
+    symbols.update(dict(neg='¬',lnot='¬',oplus='⊕',odot='⊙',land='∧',lor='∨',to='→',rightarrow='→',Rightarrow='⇒',approx='≈',le='≤',ge='≥',leq='≤',geq='≥',neq='≠',infty='∞',circ='∘',div='÷'))
     def atom(t):
         if t == "{":
             return seq(True)
+        if t in (r"\mathrm",r"\text",r"\operatorname"):
+            group=atom(next(tokens))
+            for run in group:
+                if run.tag==qn("m:r"):
+                    run.insert(0,node("rPr",node("nor")))
+            return group
+        if t in (r"\bar", r"\overline"):
+            pos = node("pos")
+            pos.set(qn("m:val"), "top")
+            return [node("bar", node("barPr", pos), node("e", *atom(next(tokens))))]
         if t == r"\frac":
             return [
                 node(
@@ -228,6 +246,8 @@ def math_text(el):
     children = [math_text(c) for c in el if not c.tag.endswith("Pr")]
     if name == "f" and len(children) == 2:
         return "(" + children[0] + ")/(" + children[1] + ")"
+    if name == "bar":
+        return "¬("+"".join(children)+")"
     if name == "rad":
         return "√(" + children[-1] + ")"
     if name in ("sub", "sup"):
@@ -288,3 +308,21 @@ class Space:
             width = (self.left - 1.1) / aspect
         self.consume(width * aspect + 1.1)
         return width
+
+
+def rich(p, text, alerts, cell=False):
+    """Preserve technical identifiers like rst_n and PIN_68 in ordinary text."""
+    parts = re.split(r"(\$[^$\n]+\$)", str(text))
+    for i, part in enumerate(parts):
+        if not part:continue
+        if i % 2:
+            equation(p, {"text":part[1:-1]}, alerts)
+            continue
+        if cell and re.fullmatch(r"[\w₀-₉¬⊕⊙·̅() +*/=−-]+",part) and re.search(r"(^[TfQUDRVI]_|\u0305)",part):
+            equation(p, {"text":part}, alerts)
+            continue
+        for chunk in re.split(r"(?<![A-Za-z0-9_])([TfQUDRVI]_(?:\{[^{}\n]+\}|[a-zA-Z0-9]+|循环)|[A-Za-z]\u0305[₀-₉ₙ]*)",part):
+            if not chunk:continue
+            if re.fullmatch(r"[TfQUDRVI]_(?:\{[^{}\n]+\}|[a-zA-Z0-9]+|循环)|[A-Za-z]\u0305[₀-₉ₙ]*",chunk):
+                equation(p, {"text":chunk},alerts)
+            else:p.add_run(protect(chunk))

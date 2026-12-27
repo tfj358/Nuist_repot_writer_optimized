@@ -200,7 +200,12 @@ def wb_input(task, prompt, model, run):
     hashes = set()
     total = 0
     scans = [{'path': path} for path in getattr(task, 'scan_images', [])]
-    for material in [*task.materials, *scans]:
+    if getattr(task,'lab',None):
+        folder,info=task.lab
+        scans.extend({'path':(folder/(key+'.png')).relative_to(task.path).as_posix()} for key in info['files'])
+    direct=[m for m in task.materials if not m.get("images")]
+    embedded=[m for m in task.materials if m.get("images")]
+    for material in [*direct,*scans,*embedded]:
         for item in [material, *material.get("images", [])]:
             path = (task.path / item["path"]).resolve()
             if (

@@ -1597,18 +1597,20 @@ function showPaused(reason) {
 }
 
 function qualityOptions(p) {
-  return {strategy:$(p+'Strategy').value, detail:$(p+'Detail').value,
+  return {...(p==='f'?{lab_mode:$('fLabMode').value,cover_mode:$('fCoverMode').value}:{}),strategy:$(p+'Strategy').value, detail:$(p+'Detail').value,
     content_rounds:Number($(p+'ContentRounds').value), layout_rounds:Number($(p+'LayoutRounds').value)};
 }
 function setQuality(p,o={}) {
+  if(p==='f'){$('fLabMode').value=o.lab_mode||'自动';$('fCoverMode').value=o.cover_mode||'自动';}
   $(p+'Strategy').value=o.strategy||'均衡'; $(p+'Detail').value=o.detail||'标准';
   $(p+'ContentRounds').value=o.content_rounds||1; $(p+'LayoutRounds').value=o.layout_rounds||1;
   qualityPreview(p);
 }
 function qualityPreview(p) {
   const q=qualityOptions(p);
-  $(p+'Preflight').textContent='生成前检查 · '+(p==='f'&&state.qualitySummary?state.qualitySummary+' · ':'')+''+q.strategy+' · '+q.detail+' · '+(p==='f'?'模板封面在写作前预检，绘图优先使用 Matplotlib':'按所选章节核对来源与公式')+' · 已启用的复核保持不变';
+  $(p+'Preflight').textContent='生成前检查 · '+(p==='f'&&state.qualitySummary?state.qualitySummary+' · ':'')+''+q.strategy+' · '+q.detail+' · '+(p==='f'?'PDF 首页 '+q.cover_mode+' · 实验工具 '+q.lab_mode+'':'按所选章节核对来源与公式')+' · 已启用的复核保持不变';
 }
+for(const id of ['fLabMode','fCoverMode']) $(id).onchange=()=>qualityPreview('f');
 for(const p of ['f','n']) {
   $(p+'Strategy').onchange=()=>{
     if($(p+'Strategy').value==='质量优先') $(p+'ContentRounds').value=$(p+'LayoutRounds').value=2;
@@ -1630,6 +1632,9 @@ function showReview(result, review = {}) {
   };
   extra('生成前检查',Object.entries(review.preflight||{}).map(pair=>pair.join(' · ')));
   extra('仍需核对的页面',Object.entries(review.pending_pages||{}).map(pair=>pair.join(' · ')));
+  extra('必做图核对',review.content?.requirements?.map(x=>x.item+' · '+x.evidence));
+  extra('未引用的内嵌图（未送独立复核）',review.photos?.skipped_embedded);
+  extra('未采纳的修订段落',review.content?.rolled_back);
   extra('图表渲染',review.charts?.map(x=>x.caption+' · '+x.engine));
   extra('材料缺失',review.content?.checks?.filter(x=>x.category==='missing').map(x=>x.item+' · '+x.evidence));
   extra('已修订正文',review.content?.diff?.map(x=>x.key+' '+x.reason.join('、')+' · '+x.before+' → '+x.after));

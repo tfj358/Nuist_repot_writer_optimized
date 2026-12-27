@@ -333,10 +333,10 @@ kill              # 关闭启动的软件"></textarea>
         </label>
         <div class="field wide">
           <span>输出</span>
-          <label class="chk"><input type="checkbox" id="fContent" checked> 独立核对实验要求、计算和原理，尝试修订正文一次</label>
-          <span class="muted small">额外消耗模型 Token。复核会读取正文、材料文本、证据笔记和最多 4 张扫描页。</span>
+          <label class="chk"><input type="checkbox" id="fContent" checked> 独立核对实验要求、计算和原理，按设定轮次修订正文</label>
+          <span class="muted small">额外消耗模型 Token。复核会读取正文、材料文本、证据笔记、所用图表及最多 4 张扫描页。</span>
           <label class="chk"><input type="checkbox" id="fPhotos"> 独立核对实验原图与报告（可选）</label>
-          <span class="muted small">开启后将分批发送实验图片、内嵌图、图片用途和正文摘录给复核模型，每批最多 4 张。需支持图片输入，额外消耗 Token。请先移除敏感内容。</span>
+          <span class="muted small">开启后将分批发送实验图片、引用内嵌图（质量优先含全部内嵌图）、图片用途和正文摘录给复核模型，每批最多 4 张。需支持图片输入，额外消耗 Token。请先移除敏感内容。</span>
           <label class="chk"><input type="checkbox" id="fPdf" checked> 同时导出 PDF</label>
           <label class="chk"><input type="checkbox" id="fReview" checked> 逐页复核并分项修订（额外消耗模型 Token）</label>
         </div>
@@ -344,6 +344,9 @@ kill              # 关闭启动的软件"></textarea>
 <label class="field"><span>篇幅</span><select id="fDetail"><option>标准</option><option>精简</option><option>详细</option><option>跟随模板</option></select></label>
 <label class="field"><span>内容修订上限</span><select id="fContentRounds"><option>1</option><option>2</option></select></label>
 <label class="field"><span>排版修订上限</span><select id="fLayoutRounds"><option>1</option><option>2</option></select></label>
+<label class="field"><span>PDF 模板首页</span><select id="fCoverMode"><option>自动</option><option>独立封面</option><option>首页题头</option></select></label>
+<label class="field"><span>数电实验工具</span><select id="fLabMode"><option>自动</option><option>仅设计图</option><option>关闭</option></select></label>
+<div class="field wide muted small">自动模式匹配触发器与八灯实验时会用本机 ModelSim 运行内置功能模型。没有仿真器时仅生成设计图。上板现象请填入实验记录。</div>
 <div class="field wide muted small" id="fPreflight"></div>
 <label class="field wide">
           <span>Token 预算（可选）</span>

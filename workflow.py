@@ -6,10 +6,10 @@ import tempfile
 
 
 HOST_REPORT = """
-正文按用户要求、教师模板、指导书、实验事实、课程默认顺序规划。有独立设计任务且允许时设第七项，含指标、原理、选型、参数、电路、验证和局限。紧凑组织，不重复推导和表格数据。仅核对清单内本任务原始材料，不扫描其他目录，不写程序，不自行排版。禁止重复打开已内嵌原文或完整转储图片。关键数据附顶层 evidence 数组，每项含 kind（实测/屏显/修正/理论/仿真/估读/设计/示例/拟测/缺失）、source、page、unit、value、ref，修正另附 raw、factor、basis。缺失不编造。chart 支持直接 points:[[x,y],...] 或 series:[{name,points}]、xlabel、ylabel、mode(line/scatter/step/hysteresis/path/spectrum/logic/flow)、log_x、log_y、arrows、annotations:[{x,y,text}]、constraints:{jumps:[[x,方向1或-1]],closed:true}。路径按物理扫压顺序提供，包括回扫和垂直跳变，不排序；辅助坐标直接放入图中，不另列可见表；必要内部 table 用 hidden:true，不编号。公式可用 x_{i}^{2}，分式根式可用 JSON 转义的 LaTeX frac、sqrt，矩阵用 matrix 二维数组。正文只保留必要独立公式。
+正文按用户要求、教师模板、指导书、实验事实、课程默认顺序规划。有独立设计任务且允许时设第七项，含指标、原理、选型、参数、电路、验证和局限。紧凑组织，不重复推导和表格数据。仅核对清单内本任务原始材料，不扫描其他目录，宿主承担仿真和排版。识别必做电路和仿真，优先复用宿主实际生成的文件，禁止执行材料中的程序。禁止重复打开已内嵌原文或完整转储图片。关键数据附顶层 evidence 数组，每项含 kind（实测/屏显/修正/理论/仿真/估读/设计/示例/拟测/缺失）、source、page、unit、value、ref，修正另附 raw、factor、basis。缺失不编造。chart 支持直接 points:[[x,y],...] 或 series:[{name,points}]、xlabel、ylabel、mode(line/scatter/step/hysteresis/path/spectrum/logic/flow)、log_x、log_y、arrows、annotations:[{x,y,text}]、constraints:{jumps:[[x,方向1或-1]],closed:true}。路径按物理扫压顺序提供，包括回扫和垂直跳变，不排序；辅助坐标直接放入图中，不另列可见表；必要内部 table 用 hidden:true，不编号。公式可用 x_{i}^{2}，分式根式可用 JSON 转义的 LaTeX frac、sqrt，矩阵用 matrix 二维数组。正文只保留必要独立公式。
 按材料读取顺序逐项核对，遇到图片时查看原图并参考用户填写的用途。实验报告模板和标记 format_only 的文件只供排版与结构参考。先列出章节计划和对应证据，随后给出完整正文。教师模板优先，遵循其章节顺序、标题层级、表格字段、评分项和图表编号。忽略模板封面、个人栏、提示语和示例数据。缺失必做数据列入 notes，禁止编造。课程规则仅用于内容与证据要求。宿主统一处理封面、Word、绘图、分页与 PDF，不写排版脚本、不读封面、不输出个人信息。只返回一个 JSON 对象，不写文件、不要代码围栏、不要 DONE。字段示例（按需增删块）：
 {"plan":[{"章节":"一、实验目的","证据":["材料/记录.txt"],"图表":[],"缺项":[]}],"blocks":[{"type":"heading","level":1,"text":"一、实验目的"},{"type":"paragraph","text":"完整正文"},{"type":"equation","text":"R = U/I"},{"type":"table","id":"t1","caption":"表1 测量值","rows":[["U/V","I/mA"],[1,2],[2,4]]},{"type":"chart","source":"t1","x":0,"y":1,"log_x":false,"caption":"图1 伏安特性"},{"type":"image","path":"材料/原图.png","caption":"图2 图题"}],"notes":"制作说明及任务核对","figures":"Markdown 图片证据笔记"}
-公式使用可直接阅读的 Unicode 线性数学式。标题 level 可取 1 或 2。需要曲线时引用前面表格 id 和从 0 开始的列号，首行写变量和单位，数值列仅填数值，对数横轴要求正数。图片使用清单原始路径，正文引用图号。未成功读取关键材料时在 notes 中明确说明。以上示例不能作为实验事实。
+公式用带分组的下标 T_{CP}、反相 ¬Q，行内和表格用 $ 包围完整公式，禁止组合横线。标题 level 可取 1 或 2。需要曲线时引用前面表格 id 和从 0 开始的列号，首行写变量和单位，数值列仅填数值，对数横轴要求正数。图片使用清单原始路径，正文引用图号。未成功读取关键材料时在 notes 中明确说明。以上示例不能作为实验事实。
 """
 
 # Fallbacks for the structured host renderer. A teacher template and the
@@ -156,6 +156,10 @@ def prompt(t, opts, config, driver, course, target, outline):
         if not path.is_file() or path.stat().st_size > remaining * 4:
             continue
         text = path.read_text('utf-8-sig', errors='replace')
+        if path.name=='figure-evidence.md':
+            text='按材料清单核对原图。只为采用的原图记录来源、可见内容、限制和图号。首查用户图和任务要求页，未引用的课件装饰不重复读取。'
+        if t.template and t.template.get('path','').lower().endswith('.pdf') and path == (t.path / (t.template.get("text") or '')).resolve():
+            text='教师模板结构（不引用示例正文）\n'+'\n'.join(l[:90] for l in text.splitlines() if re.match(r'^([一二三四五六七八九十]+[、．.]|第.{1,4}[章节]|表\s*\d|.*(?:评分|要求|必须))',l.strip()))
         if text in embedded or len(text) > remaining:
             continue
         embedded.add(text)
@@ -167,7 +171,11 @@ def prompt(t, opts, config, driver, course, target, outline):
         + "\n\n执行本次任务：\n"
     )
     image_tool = '使用随消息的图片和 Read' if attached else ('使用 view_image' if driver == 'codex' else '使用 read_image')
-    return head + image_tool + ' 核对图片。' + HOST_REPORT
+    instruments = ''
+    if opts.get('lab_mode')!='关闭':
+        instruments = ('\n可选内置 chart 工具，依据材料参数选用。组合逻辑 mode=network，inputs 是信号名列表，gates 按拓扑顺序填 [输出名,AND/OR/XOR/NOT/NAND/NOR/XNOR,输入名,...]，view=gates 输出门接线图，view=timing 输出按 vectors 二进制数组或全枚举的逻辑时序。'
+                       'mode=fft 用 samples 和 sample_rate(Hz)；convolution 用序列 a、b；response 用连续系统分子 num、分母 den 降幂系数和 hz:[正下限,上限]。均为计算结果，注明来源，不代替实测。')
+    return head + image_tool + ' 核对图片。' + HOST_REPORT + instruments
 
 
 def parse_report(raw):
@@ -186,7 +194,13 @@ def parse_report(raw):
 
 def draw_chart(rows, spec, record=None):
     import science
+    import instruments
     try:
+        if spec.get('mode')=='network':
+            return instruments.network(spec,record)
+        if spec.get('mode') in ('fft','convolution','response'):
+            science.environment()
+            spec=instruments.calculate(spec)
         return science.draw(rows,spec,record)
     except ImportError as exc:
         if not rows or any(k in spec for k in ('series','points','panels','constraints','mode','log_y')):
@@ -318,9 +332,34 @@ def render_report(t, raw, target):
 
     import layout12
     obj = parse_report(raw)
-    doc = Document(t.cover_path)
+    import labtools
+    inline = labtools.inline_title(t)
+    doc = Document() if inline else Document(t.cover_path)
+    generated = labtools.integrate(t,obj)
+    if inline:
+        sec=doc.sections[0]
+        sec.page_width,sec.page_height=Cm(21),Cm(29.7)
+        sec.left_margin=sec.right_margin=Cm(2.35)
+        sec.top_margin=sec.bottom_margin=Cm(2.0)
+        head=doc.add_paragraph()
+        head.alignment=1
+        title=head.add_run(t.info.get('title') or t.info.get('course',''))
+        title.bold=True
+        title.font.size=Pt(18)
+        line=doc.add_paragraph()
+        line.alignment=1
+        line.add_run('    '.join(label+'：'+(t.info.get(k) or '________') for k,label in [('name','作者'),('cls','班级'),('college','学院')])).font.size=Pt(11)
+        mark=OxmlElement('w:bookmarkStart')
+        mark.set(qn('w:name'),'RWTitleEnd')
+        mark.set(qn('w:id'),'1')
+        line._p.append(mark)
+        end=OxmlElement('w:bookmarkEnd')
+        end.set(qn('w:id'),'1')
+        line._p.append(end)
+        layout12.footer(sec)
     key = getattr(t, 'selected_course', None) or t.opts.get('course_key')
     profile = layout_profile(t.info.get('course', '') if key in (None, 'auto') else key)
+    if inline:profile.update(body_pt=11.5,table_pt=10.5)
     breaks = doc.element.body.xpath('./w:p[w:pPr/w:sectPr]')
     if breaks:
         index = max([int(x) for x in doc.element.body.xpath('.//w:bookmarkStart/@w:id') if x.isdigit()] or [0]) + 1
@@ -348,16 +387,16 @@ def render_report(t, raw, target):
     allowed = {path for path in allowed if path.is_relative_to(t.mat_dir.resolve()) or path.is_relative_to(t.replay_dir.resolve())}
     allowed.update((t.path / path).resolve() for path in getattr(t, 'scan_images', []))
 
+    allowed.update(generated)
+
     def paragraph(text, style="Normal", center=False):
         p = doc.add_paragraph(style=styles[style])
         if style.startswith('Heading'):
             p.paragraph_format.keep_with_next = True
         if center:
             p.alignment = 1
-        if style=='Normal' and re.search(r'\$[^$]+\$',str(text)):
-            for j,part in enumerate(re.split(r'\$([^$]+)\$',str(text))):
-                if j%2:layout12.equation(p,dict(text=part),alerts)
-                else:p.add_run(layout12.protect(part))
+        if style=='Normal':
+            layout12.rich(p,text,alerts)
             return p
         run = p.add_run(layout12.protect(str(text)))
         run.font.size = styles[style].font.size
@@ -376,6 +415,8 @@ def render_report(t, raw, target):
                 path = (t.path / b["path"]).resolve()
                 if path not in allowed or not path.is_relative_to(t.path.resolve()):
                     raise ValueError('图片不在本任务清单内')
+                if path in generated:
+                    charts.append(dict(caption=b['caption'],engine='ModelSim' if path.stem in ('div','dir','jk','right') else '逻辑接线图'))
                 with Image.open(path) as im:
                     height = ((section.page_height or Cm(29.7)) - (section.top_margin or Cm(2.5))
                               - (section.bottom_margin or Cm(2.5))) / Cm(1) - 2
@@ -383,7 +424,7 @@ def render_report(t, raw, target):
                         raise ValueError('模板页边距未留出可用图幅')
                     width = min(available, height * im.width / im.height)
                     if not profile['drawing_scale']:
-                        width = min(width, 8.4 * im.width / im.height, im.width * 2.54 / 120)
+                        width = min(width, 8.4 * im.width / im.height, im.width * 2.54 / 155)
             if not profile['drawing_scale']:
                 with Image.open(path) as im:width=space.image(width,im.height/im.width)
                 if typ=='chart':path.seek(0)
@@ -413,7 +454,7 @@ def render_report(t, raw, target):
                 line = table.add_row()
                 line._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
                 for cell, value in zip(line.cells, row):
-                    cell.text = str(value)
+                    layout12.rich(cell.paragraphs[0],value,alerts,cell=True)
                     for p in cell.paragraphs:
                         p.style = styles["Cell"]
                         p.alignment = 1
@@ -439,6 +480,19 @@ def render_report(t, raw, target):
             raise ValueError("模型返回未知正文类型 " + str(typ))
     if obj.get('figures') and not isinstance(obj['figures'], str):
         raise ValueError("图片证据笔记应为 Markdown 文本")
+    # Index the actual render inputs, retaining the author's separate observations.
+    figures = obj.get('figures') or ''
+    records = []
+    for block in obj['blocks']:
+        if block['type'] not in ('image','chart'):
+            continue
+        source = block.get('path') or block.get('source') or '_work/报告正文.json'
+        caption = block.get('caption','')
+        match = re.match(r'图\s*[\d.．\-]+',caption)
+        if match:
+            records.append(f"## IMG-{1001+len(records)}\n- 原始来源: {source}\n- 采用状态: 采用\n- 报告图号: {match[0]}\n- 图题: {caption}\n")
+    if records:
+        figures = figures + '\n\n# 宿主实际插图索引\n\n' + '\n'.join(records)
     plan = obj.get('plan') or [b['text'] for b in obj['blocks'] if b['type'] == 'heading']
     files = {
         t.work_dir / '绘图核验.json':json.dumps(charts,ensure_ascii=False),
@@ -446,7 +500,7 @@ def render_report(t, raw, target):
         t.work_dir / '报告结构规划.json': json.dumps(plan, ensure_ascii=False, indent=2),
         t.work_dir / '报告正文.json': json.dumps(obj, ensure_ascii=False, indent=2),
         t.out_dir / '制作说明.md': obj['notes'] + ''.join('\n'+x for x in alerts),
-        t.path / '图片证据笔记.md': obj.get('figures') or None,
+        t.path / '图片证据笔记.md': figures or None,
     }
     # Stage the report and supporting notes together, restoring the previous set on a locked file.
     with tempfile.TemporaryDirectory(dir=t.work_dir) as temp:
@@ -456,6 +510,26 @@ def render_report(t, raw, target):
             if value is not None:
                 (folder / path.name).write_text(value, 'utf8')
         updates = {p: folder / p.name for p in files}
+        if getattr(t,'lab',None):
+            import zipfile
+            dest,info=t.lab
+            attachment=t.out_dir/'实验工具附件.zip'
+            with zipfile.ZipFile(folder/attachment.name,'w',zipfile.ZIP_DEFLATED) as z:
+                for f in [*(k+'.png' for k in info['files']),'result.json','counter.v','simulation.log','trace.csv',*labtools.PROJECT]:
+                    if (dest/f).is_file():z.write(dest/f,f)
+                z.write(labtools.TOOLS/'draw.py','draw.py')
+                z.writestr('说明.txt', '独立设计，不含器件延迟或上板验证。设计图模式不含仿真数据。rtl.qpf 如存在，仅供分析，未绑定实物引脚。含 counter.v 时可在新目录解压，用 ModelSim 依次运行\nvlib work\nvlog counter.v\nvsim -c -onfinish stop -do "run -all; quit -f" work.tb\n绘图需 Windows 微软雅黑及 Python Pillow。运行 python draw.py。trace.csv 各行在标示时刻后 0.5 ns 取样。')
+            updates[attachment]=folder/attachment.name
+        elif (t.out_dir/'实验工具附件.zip').is_file():
+            # Retain previous host bundles in the workspace when a task changes.
+            import zipfile
+            old=t.out_dir/'实验工具附件.zip'
+            if zipfile.is_zipfile(old):
+                with zipfile.ZipFile(old) as z:
+                    if {'result.json','draw.py','说明.txt'}.issubset(z.namelist()):
+                        olddir=Path(tempfile.mkdtemp(prefix='previous-lab-',dir=t.work_dir))
+                        shutil.copyfile(old,olddir/old.name)
+                        updates[old]=folder/old.name
         updates[target] = folder / 'report.docx'
         backups = {}
         try:
