@@ -5004,6 +5004,8 @@ def input_version(t):
     for key in ('lab_mode','cover_mode'):
         if t.opts.get(key) and t.opts[key]!='自动':
             digest.update((key+'='+t.opts[key]).encode())
+    if not t.is_note and (t.opts.get("sim_cross") or t.opts.get("circuit_mode","跟随题意")!="跟随题意"):
+        digest.update(str((t.opts.get("sim_cross",False),t.opts.get("circuit_mode","跟随题意"))).encode())
     if not t.is_note and t.opts.get('sim_cycles',512) != 512:
         digest.update(('sim_cycles='+str(t.opts['sim_cycles'])).encode())
     if not t.is_note and t.cover_path.is_file():

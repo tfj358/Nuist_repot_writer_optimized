@@ -21,7 +21,9 @@ def options(opts, previous):
     for key, values in [
         ("sim_cycles", (128, 256, 512, 1024, 2048, 4096)),
         ("cover_mode", ("自动","独立封面","首页题头")),
-        ("lab_mode", ("自动","智能仿真","ModelSim","ngspice","本地求解","仅设计图","关闭")),
+        ("circuit_mode", ("跟随题意","锁定复现","自主设计")),
+        ("sim_cross",(True,False)),
+        ("lab_mode", ("自动","智能仿真","ModelSim","ngspice","Multisim","本地求解","仅设计图","关闭")),
         ("strategy", ("均衡", "节省 Token", "质量优先", "自定义")),
         ("detail", ("标准", "精简", "详细", "跟随模板")),
         ("content_rounds", (1, 2)),
@@ -235,6 +237,8 @@ def summary(task):
     if labtools.discover("vsim"):info.append("已检测到 ModelSim")
     import bench14
     if bench14.spice():info.append("已检测到 ngspice")
+    import multisim16
+    if multisim16.helper():info.append("已检测到 Multisim COM")
     if task.cover_template and (task.path / task.cover_template).is_file():
         try:
             path = task.path / task.cover_template

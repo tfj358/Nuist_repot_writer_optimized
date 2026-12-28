@@ -13,6 +13,7 @@ def cases(info):
 
 def origin(result):
     engine = result["engine"]
+    if "Multisim" in engine:return "等效电路仿真","Multisim"
     if "ModelSim" in engine:
         return "等效功能仿真", "ModelSim"
     if "ngspice" in engine:
