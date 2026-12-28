@@ -133,7 +133,16 @@ def formula(s):
     )
 
     symbols.update(dict(neg='¬',lnot='¬',oplus='⊕',odot='⊙',land='∧',lor='∨',to='→',rightarrow='→',Rightarrow='⇒',approx='≈',le='≤',ge='≥',leq='≤',geq='≥',neq='≠',infty='∞',circ='∘',div='÷'))
+    symbols.update(tau="τ",varphi="φ",gg="≫",ll="≪",rho="ρ",eta="η",xi="ξ",nu="ν",psi="ψ",varepsilon="ε",angle="∠",parallel="∥",mp="∓")
     def atom(t):
+        if t in (r"\dot",r"\ddot",r"\hat",r"\vec"):
+            accent=node("chr")
+            accent.set(qn("m:val"), {r"\dot":"\u0307",r"\ddot":"\u0308",r"\hat":"\u0302",r"\vec":"\u20d7"}[t])
+            return [node("acc",node("accPr",accent),node("e",*atom(next(tokens))))]
+        if t.startswith("\\") and t[1:] in ("lg","ln","log","sin","cos","tan","arctan","arccos","arcsin","max","min","exp","lim"):
+            txt=node("t")
+            txt.text=t[1:]
+            return [node("r",node("rPr",node("nor")),txt)]
         if t == "{":
             return seq(True)
         if t in (r"\mathrm",r"\text",r"\operatorname"):
@@ -246,6 +255,8 @@ def math_text(el):
     children = [math_text(c) for c in el if not c.tag.endswith("Pr")]
     if name == "f" and len(children) == 2:
         return "(" + children[0] + ")/(" + children[1] + ")"
+    if name == "acc":
+        return "".join(children)+el[0][0].get(qn("m:val"),"")
     if name == "bar":
         return "¬("+"".join(children)+")"
     if name == "rad":

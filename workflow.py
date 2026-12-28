@@ -416,7 +416,10 @@ def render_report(t, raw, target):
                 if path not in allowed or not path.is_relative_to(t.path.resolve()):
                     raise ValueError('图片不在本任务清单内')
                 if path in generated:
-                    charts.append(dict(caption=b['caption'],engine='ModelSim' if path.stem in ('div','dir','jk','right') else '逻辑接线图'))
+                    engine = 'ModelSim' if path.stem in ('div','dir','jk','right') else '逻辑接线图'
+                    if t.lab[1].get('general'):
+                        engine = t.lab[1].get('engine','独立设计') if path.stem=='wave' else '自主设计'
+                    charts.append(dict(caption=b['caption'],engine=engine))
                 with Image.open(path) as im:
                     height = ((section.page_height or Cm(29.7)) - (section.top_margin or Cm(2.5))
                               - (section.bottom_margin or Cm(2.5))) / Cm(1) - 2
@@ -515,10 +518,14 @@ def render_report(t, raw, target):
             dest,info=t.lab
             attachment=t.out_dir/'实验工具附件.zip'
             with zipfile.ZipFile(folder/attachment.name,'w',zipfile.ZIP_DEFLATED) as z:
-                for f in [*(k+'.png' for k in info['files']),'result.json','counter.v','simulation.log','trace.csv',*labtools.PROJECT]:
-                    if (dest/f).is_file():z.write(dest/f,f)
-                z.write(labtools.TOOLS/'draw.py','draw.py')
-                z.writestr('说明.txt', '独立设计，不含器件延迟或上板验证。设计图模式不含仿真数据。rtl.qpf 如存在，仅供分析，未绑定实物引脚。含 counter.v 时可在新目录解压，用 ModelSim 依次运行\nvlib work\nvlog counter.v\nvsim -c -onfinish stop -do "run -all; quit -f" work.tb\n绘图需 Windows 微软雅黑及 Python Pillow。运行 python draw.py。trace.csv 各行在标示时刻后 0.5 ns 取样。')
+                if info.get('general'):
+                    import experiment
+                    experiment.bundle(t,z)
+                else:
+                    for f in [*(k+'.png' for k in info['files']),'result.json','counter.v','simulation.log','trace.csv',*labtools.PROJECT]:
+                        if (dest/f).is_file():z.write(dest/f,f)
+                    z.write(labtools.TOOLS/'draw.py','draw.py')
+                    z.writestr('说明.txt', '独立设计，不含器件延迟或上板验证。设计图模式不含仿真数据。rtl.qpf 如存在，仅供分析，未绑定实物引脚。含 counter.v 时可在新目录解压，用 ModelSim 依次运行\nvlib work\nvlog counter.v\nvsim -c -onfinish stop -do "run -all; quit -f" work.tb\n绘图需 Windows 微软雅黑及 Python Pillow。运行 python draw.py。trace.csv 各行在标示时刻后 0.5 ns 取样。')
             updates[attachment]=folder/attachment.name
         elif (t.out_dir/'实验工具附件.zip').is_file():
             # Retain previous host bundles in the workspace when a task changes.
@@ -526,7 +533,7 @@ def render_report(t, raw, target):
             old=t.out_dir/'实验工具附件.zip'
             if zipfile.is_zipfile(old):
                 with zipfile.ZipFile(old) as z:
-                    if {'result.json','draw.py','说明.txt'}.issubset(z.namelist()):
+                    if {'result.json','说明.txt'}.issubset(z.namelist()) and ('draw.py' in z.namelist() or b'"general": true' in z.read('result.json')[:256]):
                         olddir=Path(tempfile.mkdtemp(prefix='previous-lab-',dir=t.work_dir))
                         shutil.copyfile(old,olddir/old.name)
                         updates[old]=folder/old.name

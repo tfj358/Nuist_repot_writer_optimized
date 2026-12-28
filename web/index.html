@@ -345,8 +345,9 @@ kill              # 关闭启动的软件"></textarea>
 <label class="field"><span>内容修订上限</span><select id="fContentRounds"><option>1</option><option>2</option></select></label>
 <label class="field"><span>排版修订上限</span><select id="fLayoutRounds"><option>1</option><option>2</option></select></label>
 <label class="field"><span>PDF 模板首页</span><select id="fCoverMode"><option>自动</option><option>独立封面</option><option>首页题头</option></select></label>
-<label class="field"><span>数电实验工具</span><select id="fLabMode"><option>自动</option><option>仅设计图</option><option>关闭</option></select></label>
-<div class="field wide muted small">自动模式匹配触发器与八灯实验时会用本机 ModelSim 运行内置功能模型。没有仿真器时仅生成设计图。上板现象请填入实验记录。</div>
+<label class="field"><span>自主实验</span><select id="fLabMode"><option>自动</option><option>智能仿真</option><option>ModelSim</option><option>ngspice</option><option>本地求解</option><option>仅设计图</option><option>关闭</option></select></label>
+<label class="field"><span>实验 Token 预算</span><input id="fSimBudget" type="number" min="0" max="10000000000" step="1" placeholder="0 表示不限"></label>
+<div class="field wide muted small">自动模式优先沿用匹配的内置实验。智能仿真会单独提取一项设计要求并生成电路，最多尝试三次。数电支持 ModelSim，线性模电支持 ngspice。缺少软件时可本地求解，指定软件时不替换。可在补充要求中指定题号。预算按请求检查，正在执行的请求可能超额。</div>
 <div class="field wide muted small" id="fPreflight"></div>
 <label class="field wide">
           <span>Token 预算（可选）</span>

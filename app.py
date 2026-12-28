@@ -4962,6 +4962,8 @@ def normalize_reviews(opts, notes=False, previous=None):
         settings['image_review'] = bool(opts.get('image_review', previous.get('image_review'))) and not notes
     if 'token_budget' in opts or 'token_budget' in previous:
         settings['token_budget'] = resources.budget(opts.get('token_budget', previous.get('token_budget')))
+    if not notes and ('sim_budget' in opts or 'sim_budget' in previous):
+        settings['sim_budget'] = resources.budget(opts.get('sim_budget',previous.get('sim_budget')))
     settings.update(acceptance.options(opts,previous))
     opts.update(settings)
     return settings
@@ -5489,266 +5491,297 @@ def _start_run(t, opts, resume):
             t.run.add('app',str(t.preflight))
     if not t.is_note and getattr(t,'lab',None):
         t.run.add('app','实验工具 · '+t.lab[1]['status'])
-    if driver == 'codex':
-        cmd = codex_launch_command(executable, t.path, perm)
-        if not t.is_note and not resume:
-            for path in getattr(t,'writing_images',[]):
-                cmd[-1:-1]=['--image',str(path)]
-    elif driver == 'workbuddy':
-        cmd = wb[0]
-    else:
-        cmd, auth_note = dsh_launch_command(api_key, resume_session)
-        t.run.add('app', auth_note)
-    cmd = drivers.command(driver, cmd, model, effort, t.work_dir)
-    t.run.add('app', f"{label} · 模型 {model or '默认'} · 思考强度 {effort or '默认'}")
+    def launch_writer(prompt):
+        if driver == 'codex':
+            cmd = codex_launch_command(executable, t.path, perm)
+            if not t.is_note and not resume:
+                for path in getattr(t,'writing_images',[]):
+                    cmd[-1:-1]=['--image',str(path)]
+        elif driver == 'workbuddy':
+            cmd = wb[0]
+        else:
+            cmd, auth_note = dsh_launch_command(api_key, resume_session)
+            t.run.add('app', auth_note)
+        cmd = drivers.command(driver, cmd, model, effort, t.work_dir)
+        t.run.add('app', f"{label} · 模型 {model or '默认'} · 思考强度 {effort or '默认'}")
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            cwd=str(t.path), env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception as e:
-        t.run.state = "failed"
-        t.run.add("error", f"启动失败：{e}")
-        return {"ok": False, "error": str(e)}
-
-    t.run.proc = proc
-    t.run.add("app", f"已启动 {label}（pid {proc.pid}），把材料交给模型…")
-
-    def feed():
         try:
-            with proc.stdin:
-                payload = drivers.wb_input(t, prompt, model, t.run) if driver == 'workbuddy' else prompt.encode('utf8')
-                proc.stdin.write(payload)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=str(t.path), env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         except Exception as e:
-            t.run.add("error", f"写入提示词失败：{e}")
-
-    def emit(name, line):
-        if name == 'stdout' and driver == 'codex':
-            return consume_codex_event(t.run, line)
-        if name == 'stdout' and driver == 'workbuddy':
-            return drivers.wb_event(t.run, line, model)
-        if name == "stdout":
-            try:
-                ev = json.loads(line)
-            except Exception:
-                t.run.add("stdout", line)
-                t.run.answer += redact_text(line, t.run.redact) + "\n"
-            else:
-                t.run.handle_event(ev)
-        else:
-            t.run.add(name, line)
-
-    def pump(stream, name):
-        try:
-            for line in stream:
-                emit(name, decode_bytes(line))
-        except Exception as exc:
-            t.run.event_failed = True
-            t.run.add('error', f'读取执行器输出失败：{type(exc).__name__}')
-        finally:
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-    threading.Thread(target=feed, daemon=True).start()
-    out_thread = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
-    err_thread = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
-    out_thread.start()
-    err_thread.start()
-
-    def drain_pumps():
-        # 进程退出后等 stdout/stderr 读完，确保 final 和最后一个 step 的 token 用量都已入库
-        for th in (out_thread, err_thread):
-            th.join(5)
-
-    def schedule_session_cleanup():
-        if not CONFIG.get("cleanup_dsh_session", True):
-            return
-        sid = t.run.session_id
-        if not sid:
-            return
-        run = t.run
-
-        def work():
-            if cleanup_dsh_session(sid):
-                log(f"已清理 DSH headless 会话：{sid}")
-                if t.run is run:
-                    run.add("app", "已清理本次 DSH headless 会话（不会留在 DSH 未分组里）")
-                    save_run_log(t)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def run_to_completion():
-        timeout_default = CONFIG.get("note_timeout") if t.is_note else CONFIG["timeout"]
-        timeout = int(opts.get("timeout") or timeout_default or 3600)
-        try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc.pid)
-            drain_pumps()
-            t.run.add("error", f"超过 {timeout // 60} 分钟仍未完成，已中止")
             t.run.state = "failed"
-            t.paused = None
-            t.run.finished = datetime.now().isoformat(timespec="seconds")
-            t.run.exit_code = -1
-            save_run_log(t)
-            t.last_usage = dict(t.run.usage)
-            t.save()
-            schedule_session_cleanup()
-            return
-        drain_pumps()
-        if driver == 'workbuddy' and code and drivers.wb_completed(t.run, code):
-            t.run.add('app', 'WorkBuddy 返回成功结果后退出异常，继续校验正文')
-            code = 0
-        if driver == 'workbuddy' and code == 0 and not t.run.cancel_requested:
+            t.run.add("error", f"启动失败：{e}")
+            return {"ok": False, "error": str(e)}
+
+        t.run.proc = proc
+        t.run.add("app", f"已启动 {label}（pid {proc.pid}），把材料交给模型…")
+
+        def feed():
             try:
-                if t.run.event_failed or not t.run.wb_success:
-                    raise ValueError('WorkBuddy 未完成本轮生成')
-                t.run.answer = t.run.wb_text
-                t.run.wb_text = ''
-            except Exception as exc:
-                t.run.add('error', f'WorkBuddy 排版失败：{exc}')
-                code = 1
-        if t.run.event_failed:
-            code = 1
-        if t.is_note and not t.run.cancel_requested and code == 0:
-            if driver == 'workbuddy' or t.run.answer.strip().startswith('HOST_NOTES:'):
+                with proc.stdin:
+                    payload = drivers.wb_input(t, prompt, model, t.run) if driver == 'workbuddy' else prompt.encode('utf8')
+                    proc.stdin.write(payload)
+            except Exception as e:
+                t.run.add("error", f"写入提示词失败：{e}")
+
+        def emit(name, line):
+            if name == 'stdout' and driver == 'codex':
+                return consume_codex_event(t.run, line)
+            if name == 'stdout' and driver == 'workbuddy':
+                return drivers.wb_event(t.run, line, model)
+            if name == "stdout":
                 try:
-                    workflow.save_note_bundle(t, t.run.answer)
-                    t.run.answer = f'DONE: {t.note_dir}'
-                    t.run.add('app', '已校验并保存逐章 Markdown 笔记')
-                except (ValueError, OSError) as exc:
-                    code = 1
-                    t.run.add('error', f'保存复习笔记失败：{exc}')
+                    ev = json.loads(line)
+                except Exception:
+                    t.run.add("stdout", line)
+                    t.run.answer += redact_text(line, t.run.redact) + "\n"
+                else:
+                    t.run.handle_event(ev)
             else:
-                normalize_note_output(t)
-        t.run.exit_code = code
-        t.run.finished = datetime.now().isoformat(timespec="seconds")
-        if t.run.cancel_requested:
-            t.run.state = "canceled"
-            t.paused = None
-            save_run_log(t)
-            t.last_usage = dict(t.run.usage)
-            t.save()
-            schedule_session_cleanup()
-            return
-        if t.is_note:
-            dm = re.search(r"DONE:\s*(.+?)\s*$", t.run.answer, re.M)
-            has_output = note_has_deliverable(t, previous)
-        else:
-            dm = re.search(r"DONE:\s*(.+?\.docx)", t.run.answer)
-            if code == 0 and not (resume and dm) and not t.run.pause_requested and not t.run.answer.strip().startswith('PAUSE:'):
+                t.run.add(name, line)
+
+        def pump(stream, name):
+            try:
+                for line in stream:
+                    emit(name, decode_bytes(line))
+            except Exception as exc:
+                t.run.event_failed = True
+                t.run.add('error', f'读取执行器输出失败：{type(exc).__name__}')
+            finally:
                 try:
-                    workflow.render_report(t, t.run.answer, out_docx(t, opts))
-                    t.run.answer = f'DONE: {out_docx(t, opts)}'
-                    t.run.add('app', '已使用结构化正文完成本地排版')
-                except Exception as exc:
-                    code = t.run.exit_code = 1
-                    t.run.add('error', f'本地排版失败：{exc}')
-            current = report_files(t)
-            changed = [path for path in current if current[path] != previous.get(path)]
-            if resume and dm and not changed:
-                changed = [path for path in current if path.name == Path(dm.group(1).strip()).name]
-            has_output = bool(changed)
-        pause_mark = re.search(r"(?m)^PAUSE:\s*(.+?)\s*$", t.run.answer)
-        reason = ""
-        if t.run.pause_requested and not (code == 0 and (dm or has_output)):
-            reason = "用户手动暂停"
-        elif pause_mark:
-            reason = pause_mark.group(1).strip() or "模型请求用户操作"
-        if reason:
-            if not t.run.session_id:
+                    stream.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        out_thread = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
+        err_thread = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
+        out_thread.start()
+        err_thread.start()
+
+        def drain_pumps():
+            # 进程退出后等 stdout/stderr 读完，确保 final 和最后一个 step 的 token 用量都已入库
+            for th in (out_thread, err_thread):
+                th.join(5)
+
+        def schedule_session_cleanup():
+            if not CONFIG.get("cleanup_dsh_session", True):
+                return
+            sid = t.run.session_id
+            if not sid:
+                return
+            run = t.run
+
+            def work():
+                if cleanup_dsh_session(sid):
+                    log(f"已清理 DSH headless 会话：{sid}")
+                    if t.run is run:
+                        run.add("app", "已清理本次 DSH headless 会话（不会留在 DSH 未分组里）")
+                        save_run_log(t)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def run_to_completion():
+            timeout_default = CONFIG.get("note_timeout") if t.is_note else CONFIG["timeout"]
+            timeout = int(opts.get("timeout") or timeout_default or 3600)
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                kill_tree(proc.pid)
+                drain_pumps()
+                t.run.add("error", f"超过 {timeout // 60} 分钟仍未完成，已中止")
                 t.run.state = "failed"
                 t.paused = None
-                t.run.add("error", f"{label} 无法继续当前会话，请处理后重新生成：{reason}")
+                t.run.finished = datetime.now().isoformat(timespec="seconds")
+                t.run.exit_code = -1
                 save_run_log(t)
                 t.last_usage = dict(t.run.usage)
                 t.save()
+                schedule_session_cleanup()
                 return
-            t.run.state = "paused"
-            t.run.pause_reason = reason
-            t.run.add("app", f"⏸ 已暂停：{reason}")
-            t.paused = {
-                "session_id": t.run.session_id,
-                "reason": reason,
-                "usage": dict(t.run.usage),
-                "pct": t.run.pct,
-                "at": datetime.now().isoformat(timespec="seconds"),
-            }
-            t.last_usage = dict(t.run.usage)
-            save_run_log(t)
-            t.save()
-            return
-        want_docx = out_docx(t, opts)
-        want_name = clean_outname((opts or {}).get("outname") or "")
-        if code == 0 and has_output:
-            if t.is_note:
-                if t.run.cancel_requested:
-                    raise InterruptedError("已中止，保留上次结果")
-                commit_chapters(t)
-                if opts.get('export_pdf', True) or opts.get('content_review'):
-                    finish_report(t, t.out_dir / '复习笔记整合版.docx', opts, env)
+            drain_pumps()
+            if driver == 'workbuddy' and code and drivers.wb_completed(t.run, code):
+                t.run.add('app', 'WorkBuddy 返回成功结果后退出异常，继续校验正文')
+                code = 0
+            if driver == 'workbuddy' and code == 0 and not t.run.cancel_requested:
+                try:
+                    if t.run.event_failed or not t.run.wb_success:
+                        raise ValueError('WorkBuddy 未完成本轮生成')
+                    t.run.answer = t.run.wb_text
+                    t.run.wb_text = ''
+                except Exception as exc:
+                    t.run.add('error', f'WorkBuddy 排版失败：{exc}')
+                    code = 1
+            if t.run.event_failed:
+                code = 1
+            if t.is_note and not t.run.cancel_requested and code == 0:
+                if driver == 'workbuddy' or t.run.answer.strip().startswith('HOST_NOTES:'):
+                    try:
+                        workflow.save_note_bundle(t, t.run.answer)
+                        t.run.answer = f'DONE: {t.note_dir}'
+                        t.run.add('app', '已校验并保存逐章 Markdown 笔记')
+                    except (ValueError, OSError) as exc:
+                        code = 1
+                        t.run.add('error', f'保存复习笔记失败：{exc}')
                 else:
-                    t.review = dict(markdown_only=True, status='skipped', message='本次仅生成 Markdown，历史整合版未更新')
-                files = t.note_files()
-                t.run.add("app", f"✅ 复习笔记已生成：{t.note_dir}"
-                                 f"（{len(files)} 个文件）")
-            else:
-                t.run.add("app", "✅ 报告已生成" + (f"：{dm.group(1).strip()}" if dm else ""))
-                if want_name:
-                    if want_docx.is_file():
-                        t.run.add("app", f"文件名已按你的要求设为 `{want_docx.name}`")
-                    else:
-                        t.run.add("error", f"注意：没找到你指定的 `{want_docx.name}`，下面按实际产出的文件交付")
-                target = max(changed, key=lambda path: current[path][0])
-                if dm:
-                    declared = t.out_dir / Path(dm.group(1).strip()).name
-                    if declared in changed:
-                        target = declared
-                if want_name and want_docx in changed:
-                    target = want_docx
-                finish_report(t, target, opts, env)
+                    normalize_note_output(t)
+            t.run.exit_code = code
             t.run.finished = datetime.now().isoformat(timespec="seconds")
             if t.run.cancel_requested:
-                t.run.state = 'canceled'
-            # 等 PDF 导出结束再标记完成：前端会一直轮询到此时刻，100% 才代表整份交付完成
-            if t.run.state == "running":
-                t.run.state = "done"
-            t.paused = None
-            t.run.pause_reason = ""
-        else:
-            t.run.state = "failed"
-            t.paused = None
-            t.run.add("error", f"{label} 退出码 {code}，未确认产出"
-                               + ("复习笔记 Markdown" if t.is_note else "DOCX"))
-            lines, _ = t.run.snapshot(0)
-            auth_errors = ("no api key", "missing_credential",
-                           "account_sign_in_required", "account_token_invalid")
-            if any(any(k in txt.lower() for k in auth_errors) for _, _, txt in lines):
-                t.run.add("error", "DSH 鉴权失败：请打开 DeepSeek Harness 重新登录账号，"
-                                   "或在界面里填写 DEEPSEEK_API_KEY 后重试")
-        save_run_log(t)
-        t.last_usage = dict(t.run.usage)
-        t.save()
-        schedule_session_cleanup()
-
-    def wait():
-        try:
-            run_to_completion()
-        except Exception as exc:
-            t.run.state = 'canceled' if t.run.cancel_requested else 'failed'
-            t.run.add('error', f'交付未完成：{exc}')
-            save_run_log(t)
-        finally:
-            if t.is_note and t.run.state != 'paused':
-                t.pending_notes = None
+                t.run.state = "canceled"
+                t.paused = None
+                save_run_log(t)
+                t.last_usage = dict(t.run.usage)
                 t.save()
-    threading.Thread(target=wait, daemon=True).start()
-    return {"ok": True, "taskId": t.id, "material_version": t.material_version()}
+                schedule_session_cleanup()
+                return
+            if t.is_note:
+                dm = re.search(r"DONE:\s*(.+?)\s*$", t.run.answer, re.M)
+                has_output = note_has_deliverable(t, previous)
+            else:
+                dm = re.search(r"DONE:\s*(.+?\.docx)", t.run.answer)
+                if code == 0 and not (resume and dm) and not t.run.pause_requested and not t.run.answer.strip().startswith('PAUSE:'):
+                    try:
+                        workflow.render_report(t, t.run.answer, out_docx(t, opts))
+                        t.run.answer = f'DONE: {out_docx(t, opts)}'
+                        t.run.add('app', '已使用结构化正文完成本地排版')
+                    except Exception as exc:
+                        code = t.run.exit_code = 1
+                        t.run.add('error', f'本地排版失败：{exc}')
+                current = report_files(t)
+                changed = [path for path in current if current[path] != previous.get(path)]
+                if resume and dm and not changed:
+                    changed = [path for path in current if path.name == Path(dm.group(1).strip()).name]
+                has_output = bool(changed)
+            pause_mark = re.search(r"(?m)^PAUSE:\s*(.+?)\s*$", t.run.answer)
+            reason = ""
+            if t.run.pause_requested and not (code == 0 and (dm or has_output)):
+                reason = "用户手动暂停"
+            elif pause_mark:
+                reason = pause_mark.group(1).strip() or "模型请求用户操作"
+            if reason:
+                if not t.run.session_id:
+                    t.run.state = "failed"
+                    t.paused = None
+                    t.run.add("error", f"{label} 无法继续当前会话，请处理后重新生成：{reason}")
+                    save_run_log(t)
+                    t.last_usage = dict(t.run.usage)
+                    t.save()
+                    return
+                t.run.state = "paused"
+                t.run.pause_reason = reason
+                t.run.add("app", f"⏸ 已暂停：{reason}")
+                t.paused = {
+                    "session_id": t.run.session_id,
+                    "reason": reason,
+                    "usage": dict(t.run.usage),
+                    "pct": t.run.pct,
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                }
+                t.last_usage = dict(t.run.usage)
+                save_run_log(t)
+                t.save()
+                return
+            want_docx = out_docx(t, opts)
+            want_name = clean_outname((opts or {}).get("outname") or "")
+            if code == 0 and has_output:
+                if t.is_note:
+                    if t.run.cancel_requested:
+                        raise InterruptedError("已中止，保留上次结果")
+                    commit_chapters(t)
+                    if opts.get('export_pdf', True) or opts.get('content_review'):
+                        finish_report(t, t.out_dir / '复习笔记整合版.docx', opts, env)
+                    else:
+                        t.review = dict(markdown_only=True, status='skipped', message='本次仅生成 Markdown，历史整合版未更新')
+                    files = t.note_files()
+                    t.run.add("app", f"✅ 复习笔记已生成：{t.note_dir}"
+                                     f"（{len(files)} 个文件）")
+                else:
+                    t.run.add("app", "✅ 报告已生成" + (f"：{dm.group(1).strip()}" if dm else ""))
+                    if want_name:
+                        if want_docx.is_file():
+                            t.run.add("app", f"文件名已按你的要求设为 `{want_docx.name}`")
+                        else:
+                            t.run.add("error", f"注意：没找到你指定的 `{want_docx.name}`，下面按实际产出的文件交付")
+                    target = max(changed, key=lambda path: current[path][0])
+                    if dm:
+                        declared = t.out_dir / Path(dm.group(1).strip()).name
+                        if declared in changed:
+                            target = declared
+                    if want_name and want_docx in changed:
+                        target = want_docx
+                    finish_report(t, target, opts, env)
+                t.run.finished = datetime.now().isoformat(timespec="seconds")
+                if t.run.cancel_requested:
+                    t.run.state = 'canceled'
+                # 等 PDF 导出结束再标记完成：前端会一直轮询到此时刻，100% 才代表整份交付完成
+                if t.run.state == "running":
+                    t.run.state = "done"
+                t.paused = None
+                t.run.pause_reason = ""
+            else:
+                t.run.state = "failed"
+                t.paused = None
+                t.run.add("error", f"{label} 退出码 {code}，未确认产出"
+                                   + ("复习笔记 Markdown" if t.is_note else "DOCX"))
+                lines, _ = t.run.snapshot(0)
+                auth_errors = ("no api key", "missing_credential",
+                               "account_sign_in_required", "account_token_invalid")
+                if any(any(k in txt.lower() for k in auth_errors) for _, _, txt in lines):
+                    t.run.add("error", "DSH 鉴权失败：请打开 DeepSeek Harness 重新登录账号，"
+                                       "或在界面里填写 DEEPSEEK_API_KEY 后重试")
+            save_run_log(t)
+            t.last_usage = dict(t.run.usage)
+            t.save()
+            schedule_session_cleanup()
+
+        def wait():
+            try:
+                run_to_completion()
+            except Exception as exc:
+                t.run.state = 'canceled' if t.run.cancel_requested else 'failed'
+                t.run.add('error', f'交付未完成：{exc}')
+                save_run_log(t)
+            finally:
+                if t.is_note and t.run.state != 'paused':
+                    t.pending_notes = None
+                    t.save()
+        threading.Thread(target=wait, daemon=True).start()
+        return {"ok": True, "taskId": t.id, "material_version": t.material_version()}
+
+    if not t.is_note and not resume:
+        import experiment, labtools
+        if experiment.eligible(t,opts):
+            def prepare_experiment():
+                try:
+                    enriched = prompt + experiment.execute(t,opts)
+                    if t.run.cancel_requested:
+                        raise InterruptedError
+                    budget = t.run.usage.get('budget',0)
+                    if budget and t.run.usage['totalTokens'] >= budget:
+                        raise ValueError('总预算已用尽，已保留实验记录，未发起写作请求')
+                    if driver=='codex':
+                        enriched = labtools.attach(t,enriched)
+                    prompt_path.write_text(enriched,'utf8')
+                    t.run.phase='写作'
+                    if t.run.cancel_requested:
+                        raise InterruptedError
+                    if launch_writer(enriched).get('ok'):
+                        return
+                except Exception as exc:
+                    t.run.add('error','实验阶段已取消' if t.run.cancel_requested else str(exc))
+                t.run.finished=datetime.now().isoformat(timespec="seconds")
+                t.last_usage=dict(t.run.usage)
+                t.run.state='canceled' if t.run.cancel_requested else 'failed'
+                save_run_log(t)
+                t.save()
+            threading.Thread(target=prepare_experiment,daemon=True).start()
+            return {"ok":True,"taskId":t.id,"material_version":t.material_version()}
+    return launch_writer(prompt)
 
 
 def decode_bytes(b: bytes) -> str:

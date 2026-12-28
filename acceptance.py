@@ -20,7 +20,7 @@ def options(opts, previous):
     out = {}
     for key, values in [
         ("cover_mode", ("自动","独立封面","首页题头")),
-        ("lab_mode", ("自动","仅设计图","关闭")),
+        ("lab_mode", ("自动","智能仿真","ModelSim","ngspice","本地求解","仅设计图","关闭")),
         ("strategy", ("均衡", "节省 Token", "质量优先", "自定义")),
         ("detail", ("标准", "精简", "详细", "跟随模板")),
         ("content_rounds", (1, 2)),
@@ -225,6 +225,8 @@ def summary(task):
     if task.template and str(task.template.get('path','')).lower().endswith('.pdf'):
         info.append('PDF 首页题头' if labtools.inline_title(task) else 'PDF 参考＋独立封面')
     if labtools.discover("vsim"):info.append("已检测到 ModelSim")
+    import bench14
+    if bench14.spice():info.append("已检测到 ngspice")
     if task.cover_template and (task.path / task.cover_template).is_file():
         try:
             path = task.path / task.cover_template

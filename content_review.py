@@ -459,7 +459,7 @@ def review(task, target, opts, ask, stage, clean, result):
         from io import BytesIO
         from docx.oxml.ns import qn
         if getattr(task,'lab',None):
-            sources['宿主实际运行记录']=json.dumps(task.lab[1],ensure_ascii=False)+'。附件是独立等效逻辑设计，非上板结果。'
+            sources['宿主实际运行记录']=json.dumps(task.lab[1],ensure_ascii=False)+'。附件记录独立设计，仅在 validated 为真时报告相应模型的结果，禁止当成硬件实测。'
         rendered=[]
         digests=set()
         for shape in doc.inline_shapes:

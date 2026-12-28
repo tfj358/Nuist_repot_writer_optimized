@@ -50,7 +50,11 @@ const path = require('node:path');
     await page.click('[data-role=image] .group-up');
     assert.equal(await page.locator('.mat-group-title').first().getAttribute('data-role'),'image');
     assert.equal(await page.inputValue('#fLabMode'),'自动');
-    await page.selectOption('#fLabMode','仅设计图');
+    for (const m of ['智能仿真','ModelSim','ngspice','本地求解','关闭','仅设计图']) {
+      await page.selectOption('#fLabMode',m);
+      assert.equal(await page.inputValue('#fLabMode'),m);
+    }
+    await page.fill('#fSimBudget','85000');
     await page.selectOption('#fCoverMode','独立封面');
     await page.uncheck('#fContent');
     await page.uncheck('#fPdf');
@@ -60,6 +64,7 @@ const path = require('node:path');
     await page.waitForSelector('#result');
     assert(failures>=2);
     assert.equal(runs.length,1);
+    assert.equal(runs[0].sim_budget,85000);
     assert.equal(runs[0].strategy,'均衡');
     assert.equal(runs[0].detail,'标准');
     assert.equal(runs[0].lab_mode,'仅设计图');

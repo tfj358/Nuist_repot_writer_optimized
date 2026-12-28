@@ -281,7 +281,7 @@ def prepare(t, opts):
         ]
     )
     requested = required_figures(raw)
-    if mode == "关闭" or not requested:
+    if mode not in ("自动","仅设计图") or not requested:
         return ""
     if re.search(
         "不(?:需要|要|用|允许)?(?:做|运行)?仿真|仅用原图|只用原图|一亮七暗|1亮7暗",
@@ -363,9 +363,9 @@ def integrate(t, obj):
                 [
                     dict(
                         type="paragraph",
-                        text=f"图{count}给出{TITLES[k]}，用于核对对应的逻辑设计。",
+                        text=f"图{count}给出{info['files'][k]}，用于核对相应设计。",
                     ),
-                    dict(type="image", path=path, caption=f"图{count}  " + TITLES[k]),
+                    dict(type="image", path=path, caption=f"图{count}  " + info["files"][k]),
                 ]
             )
     obj["notes"] += (
@@ -382,6 +382,13 @@ def verify(task, doc):
         blip = s._inline.graphic.graphicData.pic.blipFill.blip
         images.add(hashlib.sha256(doc.part.related_parts[blip.embed].blob).digest())
     checks = []
+    if info.get("general"):
+        intact = all((dest / name).is_file() and hashlib.sha256((dest / name).read_bytes()).hexdigest() == digest for name, digest in task.lab_hashes.items())
+        checks.append(dict(item="自主实验核验", status=("pass" if info["validated"] else "unknown") if intact else "issue",evidence=info["status"] if intact else "实验附件与初检不符"))
+        for key,title in info["files"].items():
+            found = bytes.fromhex(task.lab_hashes[key+".png"]) in images
+            checks.append(dict(item=title,status="pass" if found else "issue",evidence="已核对嵌入图" if found else "实验图未正确嵌入"))
+        return checks
     if info.get("validated"):
         try:
             ok = trace_check(dest / "trace.csv") == info.get("simulation")
