@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import trace_report
 
 TOOLS = Path(__file__).resolve().parent / "tools" / "logic"
 TITLES = {
@@ -347,6 +348,9 @@ def integrate(t, obj):
         k: (dest / (k + ".png")).relative_to(t.path).as_posix() for k in info["files"]
     }
     blocks = obj["blocks"]
+    # Keep omitted figures in the methods/results section instead of after the conclusion.
+    end = next((b for b in blocks if b["type"] == "heading" and
+                re.search("实验总结|总结与|思考总结|实验心得|参考文献|附录", b["text"])), None)
     linked = {b.get("path") for b in blocks if b["type"] == "image"}
     count = max(
         [
@@ -359,15 +363,30 @@ def integrate(t, obj):
     for k, path in paths.items():
         if path not in linked:
             count += 1
-            blocks.extend(
-                [
-                    dict(
-                        type="paragraph",
-                        text=f"图{count}给出{info['files'][k]}，用于核对相应设计。",
-                    ),
-                    dict(type="image", path=path, caption=f"图{count}  " + info["files"][k]),
-                ]
-            )
+            pos = blocks.index(end) if end else len(blocks)
+            blocks[pos:pos] = [
+                dict(type="paragraph", text=f"图{count}给出{info['files'][k]}。"),
+                dict(type="image", path=path, caption=f"图{count}  " + info["files"][k]),
+            ]
+    if info.get("general"):
+        eligible = {folder.strip("/") or "main" for folder, r in trace_report.cases(info)
+                    if r.get("validated") and "samples" in r}
+        for block in blocks[:]:
+            if block["type"] == "table" and "trace_id" in block and block["trace_id"] not in eligible:
+                blocks.remove(block)
+                obj["notes"] += "\n已跳过无法匹配验证记录的采样表，请核对正文表号。"
+        for prefix, result in trace_report.cases(info):
+            if not result.get("validated"):
+                continue
+            for key in result["files"]:
+                if key != "wave" and "samples" not in result:
+                    continue
+                path = paths[prefix + key]
+                for block in blocks:
+                    if block.get("path") == path and block["type"] == "image":
+                        block["caption"] = trace_report.figure_caption(block.get("caption", ""), result, key)
+            if "samples" in result:
+                trace_report.add_samples(obj, prefix, result, paths.get(prefix + "wave"))
     obj["notes"] += (
         "\n宿主工具记录 " + info["status"] + "，独立设计与硬件实测分别验收。"
     )
@@ -388,6 +407,20 @@ def verify(task, doc):
         for key,title in info["files"].items():
             found = bytes.fromhex(task.lab_hashes[key+".png"]) in images
             checks.append(dict(item=title,status="pass" if found else "issue",evidence="已核对嵌入图" if found else "实验图未正确嵌入"))
+        tables = None
+        for prefix, result in trace_report.cases(info):
+            if "targets" in info:
+                checks.append(dict(item=prefix.rstrip("/"), status="pass" if intact and result["validated"] else "unknown", evidence=result["status"]))
+            if result.get("validated") and "samples" in result:
+                expected = result["samples"]["rows"]
+                if tables is None:
+                    tables = [[[c.text for c in row.cells] for row in table.rows] for table in doc.tables]
+                found = expected in tables
+                if found:
+                    tables.remove(expected)
+                checks.append(dict(item="关键采样表 · " + result["evidence_kind"],
+                                   status="pass" if found and intact else "issue",
+                                   evidence=prefix + result["trace"] + " · 序号 " + str(result["samples"]["indices"])))
         return checks
     if info.get("validated"):
         try:

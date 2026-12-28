@@ -325,6 +325,7 @@ def body_styles(doc, t, profile):
 
 def render_report(t, raw, target):
     from docx import Document
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.shared import Cm, Pt
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
@@ -397,6 +398,8 @@ def render_report(t, raw, target):
             p.alignment = 1
         if style=='Normal':
             layout12.rich(p,text,alerts)
+            if re.fullmatch(r"\d+[.．、]\s*[^。；！？]{2,24}", str(text)):
+                p.paragraph_format.keep_with_next = True
             return p
         run = p.add_run(layout12.protect(str(text)))
         run.font.size = styles[style].font.size
@@ -418,7 +421,11 @@ def render_report(t, raw, target):
                 if path in generated:
                     engine = 'ModelSim' if path.stem in ('div','dir','jk','right') else '逻辑接线图'
                     if t.lab[1].get('general'):
-                        engine = t.lab[1].get('engine','独立设计') if path.stem=='wave' else '自主设计'
+                        import trace_report
+                        root, info = t.lab
+                        key = path.relative_to(root).with_suffix('').as_posix()
+                        result = next(r for prefix, r in trace_report.cases(info) if key == prefix + path.stem)
+                        engine = result.get('engine', '独立设计') if path.stem == 'wave' or 'samples' in result else '自主设计'
                     charts.append(dict(caption=b['caption'],engine=engine))
                 with Image.open(path) as im:
                     height = ((section.page_height or Cm(29.7)) - (section.top_margin or Cm(2.5))
@@ -457,10 +464,13 @@ def render_report(t, raw, target):
                 line = table.add_row()
                 line._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
                 for cell, value in zip(line.cells, row):
+                    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
                     layout12.rich(cell.paragraphs[0],value,alerts,cell=True)
                     for p in cell.paragraphs:
                         p.style = styles["Cell"]
                         p.alignment = 1
+                        if b.get('trace_id') and len(b['rows']) <= 9 and row is not b['rows'][-1]:
+                            p.paragraph_format.keep_with_next = True
             layout12.columns(table,b["rows"],available)
             # Keep a table from splitting immediately after its caption when it fits.
             if table.rows:

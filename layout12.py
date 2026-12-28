@@ -94,8 +94,10 @@ def columns(table, rows, width):
         for i in range(len(table.columns))
     ]
     table.autofit = False
+    # Reserve room for a long expression next to short digital control labels.
+    compact = len(weights) >= 5 and min(weights) < 3 and max(weights) > 7
     for c, w in zip(table.columns, weights):
-        floor = min(2.25, width / len(weights) * 0.86)
+        floor = min(2.25, width / len(weights) * (0.62 if compact else 0.86))
         c.width = Cm(floor + (width - floor * len(weights)) * w / sum(weights))
         for cell in c.cells:
             cell.width = c.width
@@ -135,6 +137,10 @@ def formula(s):
     symbols.update(dict(neg='¬',lnot='¬',oplus='⊕',odot='⊙',land='∧',lor='∨',to='→',rightarrow='→',Rightarrow='⇒',approx='≈',le='≤',ge='≥',leq='≤',geq='≥',neq='≠',infty='∞',circ='∘',div='÷'))
     symbols.update(tau="τ",varphi="φ",gg="≫",ll="≪",rho="ρ",eta="η",xi="ξ",nu="ν",psi="ψ",varepsilon="ε",angle="∠",parallel="∥",mp="∓")
     def atom(t):
+        if t in (r"\bmod", r"\mod"):
+            txt = node("t")
+            txt.text = " mod "
+            return [node("r", node("rPr", node("nor")), txt)]
         if t in (r"\dot",r"\ddot",r"\hat",r"\vec"):
             accent=node("chr")
             accent.set(qn("m:val"), {r"\dot":"\u0307",r"\ddot":"\u0308",r"\hat":"\u0302",r"\vec":"\u20d7"}[t])

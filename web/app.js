@@ -1631,12 +1631,12 @@ function showReview(result, review = {}) {
     for(const text of rows){const line=document.createElement('div');line.textContent=text;d.append(line);}
     result.append(d);
   };
-  const benchKeys=['实验工具','设计依据','验证记录','最大绝对偏差'];
+  const benchKeys=['实验工具','设计依据','验证记录','最大绝对偏差','采样依据'];
   const entries=Object.entries(review.preflight||{});
   extra('生成前检查',entries.filter(([key])=>!benchKeys.includes(key)).map(pair=>pair.join(' · ')));
   extra('自主实验',entries.filter(([key])=>benchKeys.includes(key)).map(pair=>pair.join(' · ')));
   extra('仍需核对的页面',Object.entries(review.pending_pages||{}).map(pair=>pair.join(' · ')));
-  extra('必做图核对',review.content?.requirements?.map(x=>x.item+' · '+x.evidence));
+  extra('实验图表核对',review.content?.requirements?.map(x=>x.item+' · '+x.evidence));
   extra('未引用的内嵌图（未送独立复核）',review.photos?.skipped_embedded);
   extra('未采纳的修订段落',review.content?.rolled_back);
   extra('图表渲染',review.charts?.map(x=>x.caption+' · '+x.engine));

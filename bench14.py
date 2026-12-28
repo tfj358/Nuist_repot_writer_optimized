@@ -217,13 +217,15 @@ def digital(s, d, wd, mode):
             resets += 1
             tb.append("rst=1; #1; rst=0;")
             q = init
-        q, y = table[q, x]
+        before = q
+        q, y = table[before, x]
         trace.append(
             dict(
                 index=i,
                 reset=int(reset),
                 sample_ns=i * s["period_ns"] + resets + half + 0.5,
                 x=x,
+                before=before,
                 state=q,
                 actual=y,
                 target=s["expected"][i],
