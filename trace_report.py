@@ -21,6 +21,16 @@ def origin(result):
 
 
 def figure_caption(caption, result, key):
+    source = result.get("figure_sources", {}).get(key)
+    if source:
+        number = re.match(r"图\s*[\d.．-]+", caption)
+        title = result["files"][key]
+        if source != "theory":
+            kind, engine = origin(result["modules"][source])
+            title = f"{engine} {kind} · {title}"
+        else:
+            title = "理论推演 · " + title.removeprefix("理论推演 · ")
+        return (number[0] + "  " if number else "") + title
     kind, engine = origin(result)
     number = re.match(r"图\s*[\d.．-]+", caption)
     title = caption[number.end() :].strip() if number else caption
@@ -71,8 +81,47 @@ def prepare(result, rows, detail):
     if result["domain"] != "digital" or not result["design"]["state_bits"]:
         return
     limit = {"精简": 4, "详细": 16}.get(detail, 8)
+    if result.get("profile") == "serial101_bcd":
+        words = result["analysis"]["words"]
+        start = 8 * len(words)
+        indices = [i * 8 + 7 for i in range(len(words))]
+        indices.extend(
+            start + j - 1
+            for j in (9, 20, 21, 200, 201, 3, 5, 7, 8, 19, 199, 202)
+            if start + j <= len(rows) - 8
+        )
+        picks = sorted(indices[:limit])
+        table = [["序号", "组内拍次", "地址", "X", "现态→次态", "Z", "预期", "累计"]]
+        for i in picks:
+            r = rows[i]
+            tick = i % 8 + 1 if i < start else i - start + 1
+            table.append(
+                [
+                    str(i),
+                    str(tick),
+                    str(r["address"]),
+                    str(r["bit"]),
+                    f"{r['fsm_before']:02b}→{r['fsm_after']:02b}",
+                    str(r["hit"]),
+                    f"{r['expected_count']:02d}",
+                    f"{r['count']:02d}",
+                ]
+            )
+        result["samples"] = dict(
+            indices=picks,
+            rows=table,
+            total=len(rows),
+            legend="地址、X、Z 取沿前值，累计为沿后十进制读数",
+        )
+        result["analysis"]["continuous_start_index"] = start
+        result["analysis"]["continuous_cycles"] = len(rows) - start - 8
+        return
     indices = sample_indices(rows, limit)
     bits = result["design"]["state_bits"]
+
+    def state_value(value):
+        return format(value, f"0{bits}b") if bits <= 10 else hex(value)
+
     table = [["序号", "时间/ns", "输入 x", "现态", "次态", "期望 y", "输出 y"]]
     for i in indices:
         r = rows[i]
@@ -81,13 +130,15 @@ def prepare(result, rows, detail):
                 str(i) + ("*" if r["reset"] else ""),
                 str(r["sample_ns"]),
                 str(r["x"]),
-                format(r["before"], f"0{bits}b"),
-                format(r["state"], f"0{bits}b"),
+                state_value(r["before"]),
+                state_value(r["state"]),
                 str(r["target"]),
                 str(r["actual"]),
             ]
         )
     result["samples"] = dict(indices=indices, rows=table, total=len(rows))
+    if bits > 10:
+        result["samples"]["legend"] = "状态为十六进制，* 表示采样前初始化"
 
 
 def transitions(rows):
@@ -218,7 +269,8 @@ def state_plot(make, rows, bits):
     # A bounded excerpt keeps labels legible on a portrait page.
     if len(edges) > 20:
         edges = [edges[i] for i in sample_indices([rows[idx] for _, idx in edges], 20)]
-    cols = 4 if bits <= 5 else 3
+    cols = 1 if bits > 32 else 2 if bits > 12 else 4 if bits <= 5 else 3
+    edges = edges[: cols * 6]
     lines = (len(edges) + cols - 1) // cols
     fig = make(0.94 * lines + 0.12)
     ax = fig.subplots()
@@ -246,7 +298,7 @@ def state_plot(make, rows, bits):
                 ha="center",
                 va="center",
                 color="#183049",
-                fontsize=12,
+                fontsize=min(12, 335 / (cols * len(value))),
                 family="DejaVu Sans Mono",
             )
         ax.annotate(
@@ -308,7 +360,7 @@ def add_samples(obj, prefix, result, wave):
     table.update(
         rows=samples["rows"],
         hidden=False,
-        caption=f"{ref}  {engine} {kind}关键采样（状态为二进制，* 表示采样前初始化）",
+        caption=f"{ref}  {engine} {kind}关键采样（{samples.get('legend', '状态为二进制，* 表示采样前初始化')}）",
     )
     evidence[:] = [
         r for r in evidence if not isinstance(r, dict) or r.get("trace_id") != label

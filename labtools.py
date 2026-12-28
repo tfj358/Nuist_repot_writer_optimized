@@ -350,7 +350,7 @@ def integrate(t, obj):
     blocks = obj["blocks"]
     # Keep omitted figures in the methods/results section instead of after the conclusion.
     end = next((b for b in blocks if b["type"] == "heading" and
-                re.search("实验总结|总结与|思考总结|实验心得|参考文献|附录", b["text"])), None)
+                re.search("实验总结|总结与|思考与?总结|实验心得|参考文献|附录|^六、附件", b["text"])), None)
     linked = {b.get("path") for b in blocks if b["type"] == "image"}
     count = max(
         [
@@ -376,16 +376,16 @@ def integrate(t, obj):
                 blocks.remove(block)
                 obj["notes"] += "\n已跳过无法匹配验证记录的采样表，请核对正文表号。"
         for prefix, result in trace_report.cases(info):
-            if not result.get("validated"):
-                continue
             for key in result["files"]:
-                if key != "wave" and "samples" not in result:
+                sourced = key in result.get("figure_sources", {})
+                verified = result.get("validated") and (key == "wave" or "samples" in result)
+                if not (sourced or verified):
                     continue
                 path = paths[prefix + key]
                 for block in blocks:
                     if block.get("path") == path and block["type"] == "image":
                         block["caption"] = trace_report.figure_caption(block.get("caption", ""), result, key)
-            if "samples" in result:
+            if result.get("validated") and "samples" in result:
                 trace_report.add_samples(obj, prefix, result, paths.get(prefix + "wave"))
     obj["notes"] += (
         "\n宿主工具记录 " + info["status"] + "，独立设计与硬件实测分别验收。"

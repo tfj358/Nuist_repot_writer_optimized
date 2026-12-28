@@ -73,6 +73,24 @@ def choose(courses, match, t, opts):
     return c
 
 
+def content_plan(course, title, records):
+    """Plan evidence within teacher headings, independently of page count."""
+    if '制图' in course:
+        return ['视图投影与比例', '基准、尺寸和公差', '图样核对与修改依据']
+    if '模电' in course or '模拟电子' in course:
+        return ['工作点与参数选取', '关键工况及理论计算', '原始数据、响应曲线与偏差分析']
+    if 'EDA' in course.upper() or '电子设计自动化' in course:
+        return ['设计约束与模块接口', '激励、边界及仿真波形', '综合、时序和硬件记录分别核实']
+    clues = title + ' ' + ' '.join(m.get('name','') for m in records if not m.get('format_only'))
+    if re.search('状态机|序列.*检测|时序逻辑|计数器|移位寄存器', clues):
+        return ['系统分块和信号路径', '状态含义、编码与转移图表', '激励方程、时钟沿和复位',
+                '原图接线与模型假设', '各组输入逐拍波形、命中或使能和累计值',
+                '重叠、跨周期、进位或回绕等适用边界', '理论与实际采样核对、反例及实测缺项']
+    if re.search('数电|数字电', course):
+        return ['逻辑功能与化简', '器件接线与有效电平', '真值表或时序及典型反例', '验证结果与局限']
+    return ['任务目标与方法', '关键步骤与原始依据', '结果、误差与局限']
+
+
 def prompt(t, opts, config, driver, course, target, outline):
     root = Path(config["skill_root"])
     attached = driver == "workbuddy"
@@ -83,7 +101,9 @@ def prompt(t, opts, config, driver, course, target, outline):
         records.append(
             dict(kind="本次粘贴材料", role="extra", order=len(records), path=text.relative_to(t.path).as_posix())
         )
+    checks = content_plan(course.get('key') or t.info.get('course',''), t.info.get('title',''), records)
     data = {
+        "分项规划": checks,
         "课程": t.info.get("course"),
         "题目": t.info.get("title"),
         "课程资源": course or "按通用规则处理",
@@ -175,7 +195,11 @@ def prompt(t, opts, config, driver, course, target, outline):
     if opts.get('lab_mode')!='关闭':
         instruments = ('\n可选内置 chart 工具，依据材料参数选用。组合逻辑 mode=network，inputs 是信号名列表，gates 按拓扑顺序填 [输出名,AND/OR/XOR/NOT/NAND/NOR/XNOR,输入名,...]，view=gates 输出门接线图，view=timing 输出按 vectors 二进制数组或全枚举的逻辑时序。'
                        'mode=fft 用 samples 和 sample_rate(Hz)；convolution 用序列 a、b；response 用连续系统分子 num、分母 den 降幂系数和 hz:[正下限,上限]。均为计算结果，注明来源，不代替实测。')
-    return head + image_tool + ' 核对图片。' + HOST_REPORT + instruments
+    return (head + image_tool + ' 核对图片。' + HOST_REPORT + instruments
+            + '\n在教师章节内按分项规划安排证据。每项适用要求关联图表、数据或推导，正文结合关键结果解释原因。'
+              '实测原图、用户仿真截图、独立等效仿真、本地计算和理论推演分别标明。只有原理图时梳理信号路径。'
+              '完整的时序实验应对照各组命中拍次、边沿条件和边界验证，避免用最终累计替代动态分析。'
+              '缺项与不适用项记在制作说明中，遵守用户范围，按内容组织篇幅。')
 
 
 def parse_report(raw):
@@ -425,7 +449,13 @@ def render_report(t, raw, target):
                         root, info = t.lab
                         key = path.relative_to(root).with_suffix('').as_posix()
                         result = next(r for prefix, r in trace_report.cases(info) if key == prefix + path.stem)
-                        engine = result.get('engine', '独立设计') if path.stem == 'wave' or 'samples' in result else '自主设计'
+                        origin = result.get('figure_sources', {}).get(path.stem)
+                        if origin == 'theory':
+                            engine = '理论推演'
+                        elif origin:
+                            engine = result['modules'][origin]['engine']
+                        else:
+                            engine = result.get('engine', '独立设计') if path.stem == 'wave' or 'samples' in result else '自主设计'
                     charts.append(dict(caption=b['caption'],engine=engine))
                 with Image.open(path) as im:
                     height = ((section.page_height or Cm(29.7)) - (section.top_margin or Cm(2.5))
@@ -436,7 +466,13 @@ def render_report(t, raw, target):
                     if not profile['drawing_scale']:
                         width = min(width, 8.4 * im.width / im.height, im.width * 2.54 / 155)
             if not profile['drawing_scale']:
-                with Image.open(path) as im:width=space.image(width,im.height/im.width)
+                with Image.open(path) as im:
+                    if typ == 'image' and path in generated and path.stem in ('wave', 'boundary', 'theory_wave'):
+                        # Keep per-clock labels legible, allowing a page break before a dense diagram.
+                        width = min(available, height * im.width / im.height, im.width * 2.54 / 155)
+                        space.consume(width * im.height / im.width + 1.1)
+                    else:
+                        width=space.image(width, im.height/im.width)
                 if typ=='chart':path.seek(0)
             p = doc.add_paragraph(style=styles["Normal"])
             p.alignment = 1
@@ -460,6 +496,8 @@ def render_report(t, raw, target):
             table = doc.add_table(
                 rows=0, cols=max(map(len, b["rows"])), style="Table Grid" if "Table Grid" in doc.styles else None
             )
+            compact = len(b['rows']) <= 6 and all(sum(len(str(v)) for v in r) <= 68 for r in b['rows'])
+            keep_table = compact or (b.get('trace_id') and len(b['rows']) <= 9)
             for row in b["rows"]:
                 line = table.add_row()
                 line._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
@@ -469,7 +507,7 @@ def render_report(t, raw, target):
                     for p in cell.paragraphs:
                         p.style = styles["Cell"]
                         p.alignment = 1
-                        if b.get('trace_id') and len(b['rows']) <= 9 and row is not b['rows'][-1]:
+                        if keep_table and row is not b['rows'][-1]:
                             p.paragraph_format.keep_with_next = True
             layout12.columns(table,b["rows"],available)
             # Keep a table from splitting immediately after its caption when it fits.

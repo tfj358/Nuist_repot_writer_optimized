@@ -19,6 +19,7 @@ def save(path, data):
 def options(opts, previous):
     out = {}
     for key, values in [
+        ("sim_cycles", (128, 256, 512, 1024, 2048, 4096)),
         ("cover_mode", ("自动","独立封面","首页题头")),
         ("lab_mode", ("自动","智能仿真","ModelSim","ngspice","本地求解","仅设计图","关闭")),
         ("strategy", ("均衡", "节省 Token", "质量优先", "自定义")),

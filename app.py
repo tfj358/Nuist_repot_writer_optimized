@@ -5004,6 +5004,8 @@ def input_version(t):
     for key in ('lab_mode','cover_mode'):
         if t.opts.get(key) and t.opts[key]!='自动':
             digest.update((key+'='+t.opts[key]).encode())
+    if not t.is_note and t.opts.get('sim_cycles',512) != 512:
+        digest.update(('sim_cycles='+str(t.opts['sim_cycles'])).encode())
     if not t.is_note and t.cover_path.is_file():
         digest.update(pdf_review.file_version(t.cover_path))
     for entry in [*t.materials, t.template or {}]:

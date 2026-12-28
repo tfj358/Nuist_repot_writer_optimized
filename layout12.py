@@ -96,8 +96,13 @@ def columns(table, rows, width):
     table.autofit = False
     # Reserve room for a long expression next to short digital control labels.
     compact = len(weights) >= 5 and min(weights) < 3 and max(weights) > 7
+    floor = min(2.25, width / len(weights) * (0.62 if compact else 0.86))
+    if "现态→次态" in rows[0] and len(weights)==8:
+        # Reserve enough room for state transitions by narrowing the single-bit columns.
+        widths = {"组内拍次":2.20, "现态→次态":2.65, "X":1.25, "Z":1.25}
+        weights = [widths.get(str(name),2.0) for name in rows[0]]
+        floor = 0
     for c, w in zip(table.columns, weights):
-        floor = min(2.25, width / len(weights) * (0.62 if compact else 0.86))
         c.width = Cm(floor + (width - floor * len(weights)) * w / sum(weights))
         for cell in c.cells:
             cell.width = c.width
@@ -114,6 +119,7 @@ def formula(s):
     s = s.strip().strip("$").replace("\\ ","\u2009").replace("\\!","")
     s = re.sub(r"\\(?:qquad|quad)\b","    ",s).replace(r"\,","\u2009").replace(r"\;"," ")
     s = s.replace(r"\left(", "(").replace(r"\right)",")")
+    s = re.sub(r"\\(?:left|right)\s*(?=\\[lr](?:floor|ceil)\b)", "", s)
     s = re.sub(r"\\(?:dfrac|tfrac)\b",r"\\frac",s)
     # Our plain-text protocol permits T_CP, f_clk and T_循环 as single indices.
     s = re.sub(r"_([A-Za-z][A-Za-z0-9]+|循环|输入|输出|周期|平均|最大|最小)", r"_{\1}", s)
@@ -136,6 +142,7 @@ def formula(s):
 
     symbols.update(dict(neg='¬',lnot='¬',oplus='⊕',odot='⊙',land='∧',lor='∨',to='→',rightarrow='→',Rightarrow='⇒',approx='≈',le='≤',ge='≥',leq='≤',geq='≥',neq='≠',infty='∞',circ='∘',div='÷'))
     symbols.update(tau="τ",varphi="φ",gg="≫",ll="≪",rho="ρ",eta="η",xi="ξ",nu="ν",psi="ψ",varepsilon="ε",angle="∠",parallel="∥",mp="∓")
+    symbols.update(lfloor="⌊",rfloor="⌋",lceil="⌈",rceil="⌉")
     def atom(t):
         if t in (r"\bmod", r"\mod"):
             txt = node("t")

@@ -54,6 +54,8 @@ const path = require('node:path');
       await page.selectOption('#fLabMode',m);
       assert.equal(await page.inputValue('#fLabMode'),m);
     }
+    assert.equal(await page.inputValue('#fSimCycles'),'512');
+    await page.selectOption('#fSimCycles','1024');
     await page.fill('#fSimBudget','85000');
     await page.selectOption('#fCoverMode','独立封面');
     await page.uncheck('#fContent');
@@ -64,6 +66,7 @@ const path = require('node:path');
     await page.waitForSelector('#result');
     assert(failures>=2);
     assert.equal(runs.length,1);
+    assert.equal(runs[0].sim_cycles,1024);
     assert.equal(runs[0].sim_budget,85000);
     assert.equal(runs[0].strategy,'均衡');
     assert.equal(runs[0].detail,'标准');

@@ -347,7 +347,8 @@ kill              # 关闭启动的软件"></textarea>
 <label class="field"><span>PDF 模板首页</span><select id="fCoverMode"><option>自动</option><option>独立封面</option><option>首页题头</option></select></label>
 <label class="field"><span>自主实验</span><select id="fLabMode"><option>自动</option><option>智能仿真</option><option>ModelSim</option><option>ngspice</option><option>本地求解</option><option>仅设计图</option><option>关闭</option></select></label>
 <label class="field"><span>实验 Token 预算</span><input id="fSimBudget" type="number" min="0" max="10000000000" step="1" placeholder="0 表示不限"></label>
-<div class="field wide muted small">自动模式优先沿用匹配的内置实验。智能仿真会单独提取一项设计要求并生成电路，最多尝试三次。数电支持 ModelSim，线性模电支持 ngspice。缺少软件时可本地求解，指定软件时不替换。可在补充要求中指定题号。预算按请求检查，正在执行的请求可能超额。</div>
+<label class="field"><span>时序测试上限（每个目标）</span><select id="fSimCycles"><option>128</option><option>256</option><option selected>512</option><option>1024</option><option>2048</option><option>4096</option></select></label>
+<div class="field wide muted small">自动模式优先匹配内置实验，可在补充要求中指定题号。通用设计最多验证两个目标。数电支持 ModelSim，线性模电支持 ngspice。选择指定软件时仅使用该软件，验证失败时可按独立参考机保留理论图。预算按请求检查。</div>
 <div class="field wide muted small" id="fPreflight"></div>
 <label class="field wide">
           <span>Token 预算（可选）</span>

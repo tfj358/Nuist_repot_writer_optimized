@@ -1598,10 +1598,11 @@ function showPaused(reason) {
 }
 
 function qualityOptions(p) {
-  return {...(p==='f'?{lab_mode:$('fLabMode').value,sim_budget:Number($('fSimBudget').value||0),cover_mode:$('fCoverMode').value}:{}),strategy:$(p+'Strategy').value, detail:$(p+'Detail').value,
+  return {...(p==='f'?{lab_mode:$('fLabMode').value,sim_cycles:Number($('fSimCycles').value),sim_budget:Number($('fSimBudget').value||0),cover_mode:$('fCoverMode').value}:{}),strategy:$(p+'Strategy').value, detail:$(p+'Detail').value,
     content_rounds:Number($(p+'ContentRounds').value), layout_rounds:Number($(p+'LayoutRounds').value)};
 }
 function setQuality(p,o={}) {
+  if(p==='f') $('fSimCycles').value=o.sim_cycles||512;
   if(p==='f'){$('fSimBudget').value=o.sim_budget||'';$('fLabMode').value=o.lab_mode||'自动';$('fCoverMode').value=o.cover_mode||'自动';}
   $(p+'Strategy').value=o.strategy||'均衡'; $(p+'Detail').value=o.detail||'标准';
   $(p+'ContentRounds').value=o.content_rounds||1; $(p+'LayoutRounds').value=o.layout_rounds||1;
@@ -1631,10 +1632,11 @@ function showReview(result, review = {}) {
     for(const text of rows){const line=document.createElement('div');line.textContent=text;d.append(line);}
     result.append(d);
   };
-  const benchKeys=['实验工具','设计依据','验证记录','最大绝对偏差','采样依据'];
   const entries=Object.entries(review.preflight||{});
-  extra('生成前检查',entries.filter(([key])=>!benchKeys.includes(key)).map(pair=>pair.join(' · ')));
-  extra('自主实验',entries.filter(([key])=>benchKeys.includes(key)).map(pair=>pair.join(' · ')));
+  const benchKeys=['实验工具','设计依据','验证记录','最大绝对偏差','采样依据'];
+  const isBench=key=>benchKeys.includes(key)||key.startsWith('分模块核验');
+  extra('生成前检查',entries.filter(([key])=>!isBench(key)).map(pair=>pair.join(' · ')));
+  extra('自主实验',entries.filter(([key])=>isBench(key)).map(pair=>pair.join(' · ')));
   extra('仍需核对的页面',Object.entries(review.pending_pages||{}).map(pair=>pair.join(' · ')));
   extra('实验图表核对',review.content?.requirements?.map(x=>x.item+' · '+x.evidence));
   extra('未引用的内嵌图（未送独立复核）',review.photos?.skipped_embedded);

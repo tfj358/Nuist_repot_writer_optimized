@@ -34,20 +34,24 @@ def check(s):
         "缺少需求或来源",
     )
     if s["domain"] == "digital":
-        b = integer(s["bits"], 1, 10)
-        w = integer(s["width"], 1, 16)
+        require(s.get("logic") in (None, "seq", "comb"), "逻辑类型必须为 seq 或 comb")
+        b = integer(s["bits"], 1, 10 if s.get("logic") == "comb" else 32)
+        w = integer(s["width"], 1, 64)
         require(integer(s["period_ns"], 2, 10000) % 2 == 0, "周期须为偶数")
         n = len(s["vectors"])
-        require(1 <= n <= 1024 and n == len(s["expected"]), "向量数或参考结果长度不符")
+        require(1 <= n <= 4096 and n == len(s["expected"]), "向量数或参考结果长度不符")
         for k, size in [("vectors", b), ("expected", w)]:
             for x in s[k]:
                 integer(x, 0, 2**size - 1)
         for i in s.get("resets", []):
             integer(i, 0, n - 1)
         if s.get("logic") == "comb":
-            require(len(set(s["vectors"])) == 2**b, "组合逻辑要求穷举输入")
+            require(
+                len(s["vectors"]) <= 1024 and len(set(s["vectors"])) == 2**b,
+                "组合逻辑要求穷举输入，最多1024项",
+            )
         if s.get("logic") == "seq":
-            require(8 <= n <= 128, "时序测试须有8到128拍")
+            require(8 <= n <= 4096, "时序测试须有8到4096拍")
         return
     require(
         s["domain"] == "analog" and s["kind"] in ("dc", "ac", "tran"), "未知分析类型"
@@ -138,7 +142,7 @@ def expression(text):
         if isinstance(a, ast.Name) and a.id in ("q", "x"):
             return (lambda q, x: q) if a.id == "q" else (lambda q, x: x)
         if isinstance(a, ast.Constant):
-            v = integer(a.value, 0, 2**32 - 1)
+            v = integer(a.value, 0, 2**64 - 1)
             return lambda q, x: v
         if isinstance(a, ast.IfExp):
             t, y, n = map(compile_node, [a.test, a.body, a.orelse])
@@ -158,48 +162,147 @@ def expression(text):
         def calc(q, x):
             v = rfun(q, x)
             if kind in (ast.LShift, ast.RShift):
-                integer(int(v), 0, 31)
-            return int(OPS[kind](lfun(q, x), v))
+                integer(int(v), 0, 63)
+            return integer(int(OPS[kind](lfun(q, x), v)), -(2**127), 2**127 - 1)
 
         return calc
 
     return compile_node(root.body)
 
 
-def digital(s, d, wd, mode):
+def verilog(text):
+    """Lower the already validated integer AST. Never splice model text into HDL."""
+    symbols = {
+        ast.Add: "+",
+        ast.Sub: "-",
+        ast.BitOr: "|",
+        ast.BitAnd: "&",
+        ast.BitXor: "^",
+        ast.LShift: "<<<",
+        ast.RShift: ">>>",
+        ast.Eq: "==",
+        ast.NotEq: "!=",
+        ast.Lt: "<",
+        ast.Gt: ">",
+        ast.LtE: "<=",
+        ast.GtE: ">=",
+    }
+
+    def emit(a):
+        if isinstance(a, ast.Name) and a.id in ("x", "q"):
+            return "wide_" + a.id
+        if isinstance(a, ast.Constant):
+            return f"128'sd{integer(a.value, 0, 2**64 - 1)}"
+        if isinstance(a, ast.IfExp):
+            return f"({emit(a.test)} ? {emit(a.body)} : {emit(a.orelse)})"
+        if isinstance(a, ast.UnaryOp):
+            return (
+                "("
+                + {ast.Invert: "~", ast.USub: "-"}[type(a.op)]
+                + emit(a.operand)
+                + ")"
+            )
+        if isinstance(a, ast.Compare):
+            return f"(({emit(a.left)} {symbols[type(a.ops[0])]} {emit(a.comparators[0])}) ? 128'sd1 : 128'sd0)"
+        return f"({emit(a.left)} {symbols[type(a.op)]} {emit(a.right)})"
+
+    return emit(ast.parse(text.strip(), mode="eval").body)
+
+
+def compile_logic(s, d):
     b, w = s["bits"], s["width"]
-    n = integer(d["state_bits"], 0, min(10, 12 - b))
+    n = d.get("state_bits")
+    require(
+        type(n) is int and 0 <= n <= 64,
+        "请给出内部寄存器位宽 1～64，组合电路填 0。" + str(d.get("limits", ""))[:180],
+    )
     require(
         s.get("logic", "seq" if n else "comb") == ("seq" if n else "comb"),
         "时序/组合类型与任务不一致",
     )
     init = integer(d["initial"], 0, 2**n - 1)
     if n:
-        require(8 <= len(s["vectors"]) <= 128, "时序测试须有8到128拍")
+        require(8 <= len(s["vectors"]) <= 4096, "时序测试须有8到4096拍")
     else:
-        require(len(set(s["vectors"])) == 2**b, "组合逻辑要求穷举输入")
+        require(
+            len(s["vectors"]) <= 1024 and len(set(s["vectors"])) == 2**b,
+            "组合逻辑要求穷举输入",
+        )
     h = max(n, 1)
     nf, yf = expression(d["next"]), expression(d["output"])
-    table = {}
     lines = [
         f"module dut(input clk,rst,input [{b - 1}:0] x, output reg [{h - 1}:0] q, output reg [{w - 1}:0] y);",
-        f"reg [{h - 1}:0] nq; reg [{w - 1}:0] ny;",
-        "always @* begin case ({q,x})" if n else "always @* begin case (x)",
-    ]
-    for q in range(2**n):
-        for x in range(2**b):
-            a = integer(nf(q, x), 0, 2**n - 1)
-            y = integer(yf(q, x), 0, 2**w - 1)
-            table[q, x] = (a, y)
-            lines.append(f"{n + b}'d{q * 2**b + x}: begin nq={a}; ny={y}; end")
-    lines += [
-        "default: begin nq=0; ny=0; end endcase end",
-        f"always @(posedge clk or posedge rst) if(rst) begin q<={init}; y<=0; end else begin q<=nq; y<=ny; end"
+        "wire signed [127:0] wide_x = x;",
+        "wire signed [127:0] wide_q = q;" if n else "wire signed [127:0] wide_q = 0;",
+        f"wire [{h - 1}:0] nq = {verilog(d['next'])};",
+        f"wire [{w - 1}:0] ny = {verilog(d['output'])};",
+        f"always @(posedge clk or posedge rst) if(rst) begin q<={h}'d{init}; y<=0; end else begin q<=nq; y<=ny; end"
         if n
         else "always @* begin q=0; y=ny; end",
         "endmodule",
     ]
-    (wd / "design.v").write_text("\n".join(lines) + "\n", "ascii")
+
+    def step(q, x):
+        return integer(nf(q, x), 0, 2**n - 1), integer(yf(q, x), 0, 2**w - 1)
+
+    return h, init, step, "\n".join(lines)
+
+
+def digital(s, d, wd, mode):
+    return run_digital(s, wd, mode, *compile_logic(s, d))
+
+
+def cascade(s, parts, wd, mode):
+    """Link the same registered outputs used in the standalone HDL checks."""
+    stages = []
+    definitions = []
+    wires = []
+    h = init = 0
+    previous = "x"
+    states = []
+    for i, (spec, design) in enumerate(parts):
+        n, initial, step, module = compile_logic(spec, design)
+        require(n + h <= 64, "级联寄存器总宽度超过64位")
+        definitions.append(module.replace("module dut(", f"module stage{i}(", 1))
+        wires.extend(
+            [
+                f"wire [{n - 1}:0] q{i}; wire [{spec['width'] - 1}:0] y{i};",
+                f"stage{i} u{i}(clk,rst,{previous},q{i},y{i});",
+            ]
+        )
+        states.append(f"q{i}")
+        previous = f"y{i}"
+        stages.append((h, (1 << n) - 1, step))
+        init |= initial << h
+        h += n
+    definitions.append(
+        f"module dut(input clk,rst,input [{s['bits'] - 1}:0] x,output [{h - 1}:0] q,output [{s['width'] - 1}:0] y);"
+    )
+    definitions.extend(wires)
+    definitions.append("assign q={" + ",".join(reversed(states)) + "};")
+    definitions.append(f"assign y={previous}; endmodule")
+    outputs = [0] * len(parts)
+
+    def tick(q, x):
+        after = 0
+        for i, (shift, mask, advance) in enumerate(stages):
+            state, value = advance((q >> shift) & mask, x)
+            x, outputs[i] = outputs[i], value
+            after |= state << shift
+        return after, outputs[-1]
+
+    def reset():
+        outputs[:] = [0] * len(parts)
+
+    engine, rows = run_digital(
+        s, wd, mode, h, init, tick, "\n".join(definitions), reset
+    )
+    return record(wd, engine, rows, s)
+
+
+def run_digital(s, wd, mode, h, init, step, hdl, on_reset=None):
+    b, w = s["bits"], s["width"]
+    (wd / "design.v").write_text(hdl + "\n", "ascii")
     if mode == "仅设计图":
         return "仅设计", []
     half = s["period_ns"] // 2
@@ -211,14 +314,17 @@ def digital(s, d, wd, mode):
     q = init
     trace = []
     resets = 0
+    reset_indices = set(s.get("resets", []))
     for i, x in enumerate(s["vectors"]):
-        reset = i == 0 or i in s.get("resets", [])
+        reset = i == 0 or i in reset_indices
         if reset:
+            if on_reset:
+                on_reset()
             resets += 1
             tb.append("rst=1; #1; rst=0;")
             q = init
         before = q
-        q, y = table[before, x]
+        q, y = step(before, x)
         trace.append(
             dict(
                 index=i,
@@ -232,7 +338,8 @@ def digital(s, d, wd, mode):
             )
         )
         tb.append(
-            f'x={x}; #{half} clk=1; #0.5; $display("RW {i} %0d %0d",q,y); #{half - 0.5} clk=0;'
+            f"x={b}'d{x}; "
+            + f'#{half} clk=1; #0.5; $display("RW {i} %0d %0d",q,y); #{half - 0.5} clk=0;'
         )
     tb.append("$finish; end endmodule\n")
     (wd / "testbench.v").write_text("\n".join(tb), "ascii")
@@ -252,7 +359,7 @@ def digital(s, d, wd, mode):
                     "-onfinish",
                     "stop",
                     "-do",
-                    "vcd file trace.vcd; vcd add /tb/clk /tb/rst /tb/x /tb/q /tb/y; run -all; vcd flush; quit -f",
+                    "vcd file trace.vcd; vcd add -r /tb/*; run -all; vcd flush; quit -f",
                     "work.tb",
                 ],
             ],
@@ -264,7 +371,7 @@ def digital(s, d, wd, mode):
         for row, (i, q, y) in zip(trace, out):
             require(
                 (int(i), int(q), int(y)) == (row["index"], row["state"], row["actual"]),
-                "HDL 与本地状态演算不一致",
+                f"HDL 与本地状态演算不一致，序号 {i}，状态/输出 {q}/{y}，本地 {row['state']}/{row['actual']}",
             )
             row["actual"] = int(y)
         return "ModelSim + 本地状态演算", trace
@@ -456,6 +563,10 @@ def simulate(s, d, wd, mode="自动"):
         "未知实验模式或实验已关闭",
     )
     engine, rows = (digital if s["domain"] == "digital" else analog)(s, d, wd, mode)
+    return record(wd, engine, rows, s)
+
+
+def record(wd, engine, rows, s):
     for row in rows:
         row["error"] = abs(row["actual"] - row["target"])
         row["passed"] = row["error"] <= row.get("tol", 0) and abs(
