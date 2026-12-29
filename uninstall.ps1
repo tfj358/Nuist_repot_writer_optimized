@@ -155,7 +155,8 @@ if ($deleteData) {
 $knownFiles = @(
     '.gitattributes', '.gitignore', 'app.py', 'app.log', 'config.json',
     'install.ps1', 'LICENSE', 'README.md', 'requirements.txt', 'replay.py', 'pdf_review.py', 'test_pdf_review.py',
-    'drivers.py', 'workflow.py', 'test_drivers.py',
+    'drivers.py', 'workflow.py', 'test_drivers.py', 'revisions.py', 'report_tools.py', 'course_resources.py',
+    'test_routing17.py', 'test_revisions.py', 'test_revision_progress.py',
     '一键安装.bat', '一键安装.exe', 'ReportWriter.exe',
     '启动ReportWriter.bat', '一键卸载.exe', 'uninstall.ps1'
 )

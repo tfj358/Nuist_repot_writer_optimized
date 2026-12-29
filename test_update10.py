@@ -221,6 +221,20 @@ class Update10(unittest.TestCase):
                 self.assertEqual(json.load(r)['task']['info']['course'], 'After')
             worker.join()
 
+    def test_history_loads_renamed_directory_without_rewriting_original(self):
+        self.task.review = {'task_id': self.task.id}
+        self.task.save()
+        folder = self.task.path.rename(self.root / 'restored')
+        before = (folder / 'task.json').read_bytes()
+        with patch.object(app, 'TASKS', self.root), patch.object(app, 'TASK_INDEX', {}):
+            record = app.Task.load(folder)
+            self.assertEqual(record.id, folder.name)
+            reopened = app.get_task(record.id)
+            self.assertEqual(reopened.path, folder)
+            self.assertEqual(reopened.review['task_id'], folder.name)
+            self.assertEqual(reopened.public()['id'], folder.name)
+        self.assertEqual((folder / 'task.json').read_bytes(), before)
+
     def test_history_paging_and_stale_window(self):
         t = self.task
         t.save()

@@ -244,6 +244,8 @@ class TimingTests(unittest.TestCase):
 
     def test_course_routing(self):
         title = "序列信号检测器设计"
-        self.assertIn("状态", str(workflow.content_plan("数电实验", title, [])))
+        # New routing relies on verified task requirements and explicit requests.
+        self.t.info = dict(course="数电实验", title=title)
+        self.assertTrue(experiment.eligible(self.t, {}))
         for course in ("模电实验", "工程制图", "EDA设计与仿真"):
             self.assertNotIn("命中", str(workflow.content_plan(course, title, [])))

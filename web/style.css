@@ -120,16 +120,6 @@ html, body {
   box-shadow: 0 2px 8px rgba(29, 78, 216, .10);
   font-weight: 600;
 }
-.tab-badge {
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: .3px;
-  color: #fff;
-  background: var(--green);
-  border-radius: 999px;
-  padding: 2px 5px;
-  line-height: 1;
-}
 .field > span i.req { color: var(--blue); font-style: normal; }
 .role-badge {
   display: inline-block;
@@ -698,7 +688,7 @@ textarea { resize: vertical; line-height: 1.6; }
 /* ---------------- 运行区 ---------------- */
 .run-opts {
   display: grid;
-  grid-template-columns: 1fr 150px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px 18px;
 }
 .run-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 18px; }
@@ -1096,12 +1086,77 @@ textarea { resize: vertical; line-height: 1.6; }
 
 @media (max-width: 1100px) {
   .layout { grid-template-columns: 1fr; }
-  .col-right { position: static; }
-  .form-grid { grid-template-columns: 1fr; }
-  .run-opts { grid-template-columns: 1fr; }
+  .col-right { position: static; max-width: 540px; margin-inline: auto; width: 100%; }
 }
 
 .model-search { display: flex; gap: 8px; }
 .model-search input { flex: 1; min-width: 0; }
 .run-opts .field { min-width: 0; }
 .run-opts select { max-width: 100%; }
+
+/* 日常填写区和按需展开的任务选项 */
+.main-options { grid-template-columns: minmax(136px, 1fr) minmax(190px, 1.5fr); }
+.file-options, .draft-link, .revision-bar, .version-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.file-options { color: var(--ink-2); font-size: 13px; }
+.file-options > span { font-weight: 600; }
+.main-options textarea, #revisionText { resize: vertical; line-height: 1.6; }
+.advanced, .sub-options { border-top: 1px solid var(--line); margin-top: 14px; }
+.advanced, #systemOptions, .result-details { font-size: 13px; color: var(--ink-2); }
+.advanced summary, #systemOptions summary, .result-details > summary {
+  cursor: pointer;
+  padding: 12px 0;
+  font-weight: 600;
+}
+.advanced > summary, #systemOptions > summary { color: var(--blue); }
+.advanced > summary { padding-bottom: 0; }
+.advanced > .run-opts { margin-top: 14px; }
+.sub-options:first-of-type { border-top: 0; }
+.run-opts .wide { grid-column: 1 / -1; }
+.review-options .chk { padding-block: 3px; }
+.review-options span, #labHint { line-height: 1.7; }
+.chk input[type=checkbox] { flex-shrink: 0; }
+.auth-line.ok { display: none; }
+summary.loghead { cursor: pointer; }
+summary.loghead:before { content: '▸'; margin-right: 6px; }
+details[open] > .loghead:before { content: '▾'; }
+summary .log-state { margin-left: auto; }
+details.logbox:not([open]) { border-color: var(--line); }
+details:not([open]) > .loghead { background: #f7f9fc; color: var(--ink-2); border-bottom: none; }
+details:not([open]) > .loghead .log-state { color: var(--ink-2); }
+#reviewSummary { margin-top: 12px; line-height: 1.7; color: var(--ink-2); font-size: 13px; }
+.result-details { margin-top: 8px; border-top: 1px solid #d1e9dd; }
+.result.incomplete { border-color: #ead9ad; background: #fffbf3; }
+.result.incomplete .result-title { color: #965e12; }
+.result.incomplete .result-details { border-top-color: #ead9ad; }
+.result-details > summary { padding-block: 9px; }
+.result-details button { margin: 4px 6px 4px 0; }
+.draft-link { margin-top: 12px; color: var(--blue); font-size: 13px; }
+.version-row { padding-block: 5px; gap: 4px; }
+.version-row > div { flex: 1; min-width: 140px; overflow-wrap: anywhere; line-height: 1.65; }
+#revisionPanel { margin-top: 12px; }
+#revisionPanel .field > span { font-size: 14px; font-weight: 600; }
+.revision-bar { margin-top: 9px; justify-content: flex-end; }
+.revision-bar select { flex: 1; min-width: 160px; font-size: 13px; }
+#revisionHint { line-height: 1.55; margin-top: 8px; color: var(--ink-2); }
+#preferenceGroup h4 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 0 0 8px; }
+.preference-model { margin-block: 14px 18px; }
+.preference-model .config-grid { grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); }
+#defaultOptions > div { min-width: 0; background: #f7f9fc; padding: 14px; border-radius: 12px; }
+#defaultOptions .chk { padding-block: 5px; }
+#defaultOptions .field { margin-bottom: 10px; }
+#systemOptions { border-top: 1px solid var(--line); }
+#configModal .config-bar { position: sticky; bottom: -18px; padding-bottom: 14px; background: var(--card); }
+#configModal #configPath { flex: 1; }
+@media (max-width: 660px) {
+  .preference-model .config-grid, .form-grid, .run-opts { grid-template-columns: minmax(0, 1fr); }
+  .form-grid .field.wide { grid-column: 1; }
+  .layout { padding: 10px; }
+  .card { padding: 16px; }
+  .card-head { flex-wrap: wrap; }
+  .topbar { padding: 10px; position: static; }
+}

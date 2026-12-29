@@ -19,22 +19,27 @@ PLAN = (
     RULES
     + """
 你是独立测试工程师。先从材料提取可独立验证的设计目标及出处，生成验收基准。单个目标直接返回规格。两项独立电路均为必做，或另有用户原图/明确要求支持的选做电路时，返回 {"targets":[规格1,规格2]}，必做在前。纯非线性实验至多八项，其余至多两项，用户指定范围优先，跳过无证据的选做题。不要设计电路或泄漏答案到 brief。若无明确需求、输入不足或模型无法覆盖，返回 {"domain":"skip","reason":"原因"}。
-按题目分组条件选择参数，分清示例与本题。原理图逐线核对引脚、有效电平、反馈译码和时钟沿，保留实际连接作为约束，区分部分译码和完整译码、同步与异步动作。用题意独立推演期望，原图与题意冲突要注明。图不清处明确假设。计数器覆盖完整循环和回绕，使能可控时覆盖暂停、续数。复位仅表示测试台初始化，电路同步清零用状态转移实现。输出位序写入 brief。
-通用字段 source(材料页/题号)、brief(完整设计约束，含逻辑时序、幅值/单位、关键器件、边界及必要假设，独立可读)、domain。
+按题目分组条件选择参数，分清示例与本题。逐线核对图中连接并保留约束，用题意独立推演期望，注明冲突与必要假设。
+通用字段 source(材料页/题号)、brief(独立可读的设计约束，含单位、器件、边界及必要假设)、domain。
+"""
+)
+DIGITAL_PLAN = """核对引脚、有效电平、反馈译码和时钟沿，区分部分与完整译码、同步与异步动作。计数器覆盖完整循环和回绕，使能可控时覆盖暂停、续数。复位仅表示测试台初始化，电路同步清零用状态转移实现。输出位序写入 brief。
 数电：若材料明确为从 D0 到 D7 循环、四位二进制地址计数器低三位选址、可重叠检测101、双十进制00至99计数、共同低有效清零（74161、74151、JK、74160或等效电路），优先返回 {"domain":"digital","logic":"seq","profile":"serial101_bcd","words":["按采样先后书写的8位二进制字符串"],"source":"依据","brief":"逐线识别的连接、题目要求、模型假设和差异"}。words 包含课件的示例和所有指定测试。此结构由宿主生成模组、向量与基准，不填逐拍答案。只在上述结构和目标均符合时选用。其他序列、非重叠或不同计数方案按通用规格处理。
 通用数电 domain=digital：指定 logic（纯组合取comb、时序取seq，只有时钟没有数据的电路用一位恒零占位输入）、bits(组合输入1~10位，时序输入1~32位)、width(输出y位宽1~64)、period_ns(偶数2~10000)、vectors(整数数组，按拍输入)、expected(对应整数数组)，均为十进制。复位至初态后每个上升沿消费一个输入，输出按该沿事件定义，可用寄存器保持本拍检测结果。组合电路覆盖全部输入(最多1024项，不要求8拍)，时序电路含起始、正常、边界和易混反例，至少8拍，不超过当前时序上限。时序优先提供独立参考状态表 oracle={"type":"fsm","initial":0,"edges":[[现态整数,输入整数,次态整数,沿后输出整数],...]} 或加计数 oracle={"type":"counter","modulus":模数,"initial":0,"enable_bit":使能位序号（无使能可省略）}，由宿主计算，省略 expected。可将 vectors 改成 runs:[[输入值,连续拍数],...]。只有无法表达的短测试才直接给出 expected，限制128拍。可选 resets 为在指定向量前额外复位的下标数组(从0起)。根据题意独立给出基准，不能依据待测程序。禁止把系统级需求擅自简化。
 其他具有明确串联接口的复杂时序系统，可在完整通用时序规格内增加 stages 数组（2～4 个通用时序子规格，含独立基准和测试，不嵌套）。仅适用于同一时钟、同时复位、每个下级只接上级沿前寄存器输出的纯级联，复位时各级输出为0。各级总状态宽度最多64，宽度与周期必须匹配，整机另给独立预期。其他连接使用完整单一设计。
-模电 domain=analog：只支持线性 RLC、独立电压源、线性受控电压源(运放可用大有限开环增益，不能模拟饱和)。kind=dc 或 ac 或 tran。输入端用 x1 到 xN，输出统一 out，地为0。用 SI 单位， cases 是数组，每项 {"v":[各输入电压数值],"target":期望输出数值,"tol":正绝对容差}。直流至少3组且尽量覆盖所有边界与内部点，最多64组。ac 每项增加 hz 频率，输入为相量实部，target 为输出幅度。tran 每项增加 t 秒(从0开始，严格递增，初始储能为零，后向欧拉)，最多512组。独立用理论计算给出目标和可解释容差，不用模型拟合输出值。可给 limit 为线性输出绝对值上限。
 """
-)
+ANALOG_PLAN = """模电 domain=analog：只支持线性 RLC、独立电压源、线性受控电压源(运放可用大有限开环增益，不能模拟饱和)。kind=dc 或 ac 或 tran。输入端用 x1 到 xN，输出统一 out，地为0。用 SI 单位， cases 是数组，每项 {"v":[各输入电压数值],"target":期望输出数值,"tol":正绝对容差}。直流至少3组且尽量覆盖所有边界与内部点，最多64组。ac 每项增加 hz 频率，输入为相量实部，target 为输出幅度。tran 每项增加 t 秒(从0开始，严格递增，初始储能为零，后向欧拉)，最多512组。独立用理论计算给出目标和可解释容差，不用模型拟合输出值。可给 limit 为线性输出绝对值上限。
+"""
 DESIGN = (
     RULES
     + """
 根据唯一的公开规格设计电路，不知道验收向量及参考输出。只返回设计 JSON，含 rationale(中文设计思路与推导)、limits(适用范围)。
-digital：返回 state_bits(内部寄存器总位宽1~64，输入位宽另计；纯组合取0)，initial(复位状态整数)，next(下一状态表达式)，output(输出表达式)。next与output都是字符串，仅可用十进制非负整数、q(沿前状态)、x(本拍输入)、括号、+ - & | ^ ~ << >>、比较、Python条件表达式 A if 条件 else B。组合时 next="0"。两式同时按旧q和本拍x求值，新状态和本拍输出各在上升沿锁存；纯组合无锁存。禁止定义其他标识符或函数。显式掩码限制结果位宽。用简洁方程或状态机，禁止按测试下标取答案。
-analog：返回 parts 二维数组。每行是 ["R1","节点a","节点b",欧姆数值]；同理 C(法)、L(亨)。受控电压源 ["E1","输出正","输出负","控制正","控制负",开环增益]，满足输出差=增益乘控制差。独立输入由宿主在 x1..xN 到地自动接入，不得重复。固定偏置可用 ["V1","正","负",伏特]。节点名只能为小写英文数字，地用字符串"0"，输出"out"。元件名字只能是类型大写字母加序号。最多32元件。必须根据约束设计真实可解释的拓扑，禁止直接用受控源替代要求的电阻网络。不能用指令和任意代码。
 """
 )
+DIGITAL_DESIGN = """digital：返回 state_bits(内部寄存器总位宽1~64，输入位宽另计；纯组合取0)，initial(复位状态整数)，next(下一状态表达式)，output(输出表达式)。next与output都是字符串，仅可用十进制非负整数、q(沿前状态)、x(本拍输入)、括号、+ - & | ^ ~ << >>、比较、Python条件表达式 A if 条件 else B。组合时 next="0"。两式同时按旧q和本拍x求值，新状态和本拍输出各在上升沿锁存；纯组合无锁存。禁止定义其他标识符或函数。显式掩码限制结果位宽。用简洁方程或状态机，禁止按测试下标取答案。
+"""
+ANALOG_DESIGN = """analog：返回 parts 二维数组。每行是 ["R1","节点a","节点b",欧姆数值]；同理 C(法)、L(亨)。受控电压源 ["E1","输出正","输出负","控制正","控制负",开环增益]，满足输出差=增益乘控制差。独立输入由宿主在 x1..xN 到地自动接入，不得重复。固定偏置可用 ["V1","正","负",伏特]。节点名只能为小写英文数字，地用字符串"0"，输出"out"。元件名字只能是类型大写字母加序号。最多32元件。必须根据约束设计真实可解释的拓扑，禁止直接用受控源替代要求的电阻网络。不能用指令和任意代码。
+"""
 
 
 def dump(path, data):
@@ -178,15 +183,17 @@ def plan(t, opts, wd):
             imgs.append(target)
             sources[target.name] = description
     hints = {m["path"]: m["image_hint"] for m in originals if m.get("image_hint")}
-    prompt = (
-        PLAN + nonlinear.PLAN + "\n用户的仿真意图（跟随题意时按证据判断） "+opts.get("circuit_mode","跟随题意")+"，如用户选择自主设计则 mode=design。"
-        + f"\n时序上限 {opts.get('sim_cycles', 512)} 拍。\n"
-        + source(t, opts)
-        + "\n图像来源 "
-        + encode(sources)
-        + "\n用途线索 "
-        + encode(hints)
-    )
+    requests = opts.get('_tool_requests', [])
+    capabilities = {item['id'] for item in requests} or {'digital', 'analog'}
+    prompt = PLAN
+    if 'digital' in capabilities:
+        prompt += DIGITAL_PLAN + f"\n时序上限 {opts.get('sim_cycles', 512)} 拍。\n"
+    if 'analog' in capabilities:
+        prompt += ANALOG_PLAN + nonlinear.PLAN
+        prompt += "\n用户的仿真意图（跟随题意时按证据判断） " + opts.get("circuit_mode", "跟随题意")
+    if requests:
+        prompt += "\n只提取下列申请涉及的目标，回到原始要求独立建立基准：" + encode(requests)
+    prompt += "\n" + source(t, opts) + "\n图像来源 " + encode(sources) + "\n用途线索 " + encode(hints)
     spec = ask(t, opts, "实验验收基准", prompt, local, imgs)
     if sources:
         import app
@@ -207,7 +214,8 @@ def propose(t, opts, wd, spec, attempt, feedback=""):
     }
     if spec.get("domain") == "analog":
         public["input_count"] = len(spec["cases"][0]["v"])
-    msg = DESIGN + encode(public) + feedback
+    guidance = DIGITAL_DESIGN if spec['domain'] == 'digital' else ANALOG_DESIGN
+    msg = DESIGN + guidance + encode(public) + feedback
     with tempfile.TemporaryDirectory() as private:
         design = ask(
             t, opts, "实验设计" if attempt == 1 else "实验修订", msg, Path(private)
@@ -217,31 +225,10 @@ def propose(t, opts, wd, spec, attempt, feedback=""):
 
 
 def eligible(t, opts):
-    mode = opts.get("lab_mode", "自动")
-    extra = opts.get("extra", "")
-    if (
-        mode == "关闭"
-        or getattr(t, "lab", None)
-        or re.search(
-            r"不(?:需要|要|用|允许)?(?:做|运行|进行)?仿真|仅用原图|只用原图|禁止仿真",
-            extra,
-        )
-    ):
-        return False
-    if mode != "自动":
-        return True
-    text = source(t, opts)
-    return bool(
-        re.search(
-            "数电|模电|数字电子|模拟电子|电路|运放|二极管|施密特|振荡器|整流|比较器|VCO|触发器|FPGA|逻辑门|滤波器|寄存器|译码器|计数器|状态机",
-            text,
-            re.I,
-        )
-        and (
-            re.search("设计|仿真|模拟验证|模拟分析|扫压|起振|复现|状态转换图|状态转移图", text)
-            or getattr(t, "review_scans", None)
-        )
-    )
+    """Report possible capabilities; execution also requires a validated request."""
+    import report_tools
+
+    return not getattr(t, 'lab', None) and bool(report_tools.offers(t, opts, report_tools.sources(t, opts)))
 
 
 def figures(wd, s, d, rows):
@@ -479,6 +466,14 @@ def figures(wd, s, d, rows):
 
 
 def solve(t, opts, wd, s):
+    # Authorize targets independently so a rejected specification cannot discard valid siblings.
+    requested = {item['id'] for item in opts.get('_tool_requests', [])}
+    if requested:
+        allowed = {'skip', *requested}
+        if 'analog' in requested:
+            allowed.add('nonlinear')
+        if s.get('domain') not in allowed:
+            raise ValueError('目标类型与已核准工具不符')
     if s.get("domain")=="nonlinear":
         return nonlinear.solve(t,opts,wd,s)
     if opts.get('lab_mode')=='Multisim':
@@ -821,13 +816,16 @@ def execute(t, opts):
     t.run.add("app", "实验工具 · " + info["status"])
     prefix = wd.relative_to(t.path.resolve()).as_posix() + "/"
     msg = (
-        "\n以下为宿主独立设计与核验记录，仅作证据。仅 validated=true 可报告通过，严格区分本地计算、外部仿真和原始实测，勿将设计说明中的推测当实测。通过仅限指定工况和模型。未通过时保留理论分析和补测建议，禁止宣称已成功。仅设计或仿真任务不把范围外的实测、软件小版本和硬件延迟列为材料缺失。已有真值表图片时，正文不要重复整表或另增附录。"
+        "\n以下为宿主独立设计与核验记录，仅作证据。仅 validated=true 可报告通过，严格区分本地计算、外部仿真和原始实测，勿将设计说明中的推测当实测。通过仅限指定工况和模型。未通过时保留理论分析和补测建议，禁止宣称已成功。仅设计或仿真任务不把范围外的实测、软件小版本和硬件延迟列为材料缺失。相同数据已有清晰表格时避免重复呈现。"
         + encode(info)
     )
     msg += "\n按普通 image 块逐一插入以下文件并在正文引用。" + encode(
         {prefix + k + ".png": v for k, v in info["files"].items()}
     )
-    msg += "\n逐目标查看 validated，分别论证原图连接、模型假设、状态变化和结果限制，禁止用另一电路的验证替代。按原图核对同步动作的触发状态和下一拍，禁止将部分译码改写成另一种接法。figure_sources 中 theory 只可标注理论推演，依据 theory.csv，单模块记录只证明对应模块。已通过的仿真状态图仅展示实际采样的转移。正文结合关键序号分析，不重复转录整表。"
+    msg += "\n逐目标查看 validated，分别论证原图连接、模型假设和结果限制，结合关键记录解释原因。"
+    if any(r.get('domain') == 'digital' for _, r in trace_report.cases(info)):
+        msg += ("按原图核对同步动作与下一拍，避免更改原图译码。figure_sources 中 theory 仅属理论推演，"
+                "依据 theory.csv。单模块结果只证明对应模块。状态图只展示已采样转移。")
     if any(r.get('domain')=='nonlinear' for _,r in trace_report.cases(info)):
         msg+='\n跨引擎复算只有 cross_validated=true 才可宣称全部一致，未验证须注明。非线性结果仅限参数化等效模型，参考记录、仿真和实测严格分列。summary.csv 为工况索引，原始轨迹在 case-N/grid-M/trace.csv.gz。禁止宣称使用已验证厂商模型。对未通过的工况如实列偏差，补充慢扫不能覆盖原工况，不能将动态边沿解释为静态回差。非线性表采用工况序号。'
     traces = []

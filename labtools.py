@@ -267,17 +267,26 @@ def required_figures(raw):
     return result
 
 
-def prepare(t, opts):
+def initialize(t):
     t.lab = None
+    t.lab_hashes = {}
     t.preflight = {"报告首页": "按教师 PDF 题头排版" if inline_title(t) else "独立封面"}
+    (t.work_dir / '工具选择.json').unlink(missing_ok=True)
+    return ""
+
+
+def prepare(t, opts, *, sources=None):
+    """Run the legacy digital adapter only after the host accepts a request."""
+    if not hasattr(t, "preflight"):
+        initialize(t)
     mode = opts.get("lab_mode", "自动")
     raw = "\n".join(
         [
-            opts.get("paste_text", ""),
+            opts.get("paste_text", "") if sources is None or '粘贴材料' in sources else '',
             *(
                 read(t, m.get("text") or m.get("path"))
                 for m in t.materials
-                if not m.get("format_only")
+                if not m.get("format_only") and (sources is None or m.get('path') in sources)
             ),
         ]
     )

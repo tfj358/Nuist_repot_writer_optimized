@@ -2,7 +2,7 @@
 """
 ReportWriter · 后端（南信大理工科实验报告）
 =========================================
-打开软件 → 填封面信息 → 丢入实验材料 → 自动交给 DSH 写实验报告。
+导入实验材料，填写封面信息，选择模型生成报告或复习笔记。
 
 只依赖 Python 标准库 + python-docx + Pillow（DSH 自带环境里都有）。
 """
@@ -35,6 +35,7 @@ import workflow
 import resources
 import pdf_review
 import content_review
+import revisions
 import replay as replay_engine   # 自动复现引擎（同目录 replay.py）
 
 # ---------------------------------------------------------------- 基础路径
@@ -45,11 +46,11 @@ DSH_AUTH_ENABLE_PATCH = ROOT / "assets" / "dsh-auth-enable.patch.yml"
 # 任务目录默认放在用户目录下的纯 ASCII 路径。DSH 的 Windows 沙箱要给工作区
 # 追加 ACL，当前用户必须对 work_root 有 WRITE_DAC/WRITE_OWNER；安装器会尝试
 # 给自定义工作区补 FullControl，手工改 work_root 时也要确保目录有完全控制权。
-TASKS = Path(os.environ.get("LOCALAPPDATA") or ROOT) / "ReportWriter" / "tasks"
+DATA_ROOT = Path(os.environ.get("LOCALAPPDATA") or ROOT) / "ReportWriter"
+TASKS = DATA_ROOT / "tasks"
 CONFIG_PATH = ROOT / "config.json"
 LOG_PATH = ROOT / "app.log"
-_local_appdata = os.environ.get("LOCALAPPDATA")
-COVER_HISTORY_PATH = ((Path(_local_appdata) / "ReportWriter") if _local_appdata else ROOT) / "cover_history.json"
+COVER_HISTORY_PATH = DATA_ROOT / "cover_history.json"
 COVER_HISTORY_LIMIT = 30
 COVER_HISTORY_FIELDS = ("number", "college", "major", "course", "title", "name", "cls", "sid", "teacher", "date",
                         "school", "school_font", "school_color")
@@ -58,8 +59,8 @@ _COVER_HISTORY_LOCK = threading.Lock()
 SKILL_REPO_URL = "https://github.com/Yutai233/NUIST-stem-lab-report-skill"
 SKILL_UPDATE_URL = ("https://codeload.github.com/Yutai233/NUIST-stem-lab-report-skill/"
                     "zip/refs/heads/main")
-SKILL_UPDATE_STATE_PATH = ((Path(_local_appdata) / "ReportWriter") if _local_appdata else ROOT) / "skill_update_state.json"
-SKILL_BACKUP_ROOT = ((Path(_local_appdata) / "ReportWriter") if _local_appdata else ROOT) / "skill_backups"
+SKILL_UPDATE_STATE_PATH = DATA_ROOT / "skill_update_state.json"
+SKILL_BACKUP_ROOT = DATA_ROOT / "skill_backups"
 SKILL_UPDATE_MAX_BYTES = 200 * 1024 * 1024
 _SKILL_UPDATE_APPLY_LOCK = threading.Lock()
 _SKILL_UPDATE = {
@@ -82,7 +83,7 @@ DEFAULT_CONFIG = {
     # 考前复习笔记 skill（exam-cram-notes）
     "note_skill_root": "skill/exam-cram-notes",
     "note_timeout": 3600,
-    "work_root": "%LOCALAPPDATA%\\ReportWriter\\tasks",
+    "work_root": str(TASKS),
     "timeout": 2700,
     "replay_timeout": 900,
     "port": 8791,
@@ -2142,6 +2143,7 @@ class RunState:
         self.cancel_requested = False
         self.pause_reason = ""
         self.phase = "写作"
+        self.is_revision = False
         self.usage = {
             "inputTokens": 0, "outputTokens": 0,
             "cacheReadTokens": 0, "cacheWriteTokens": 0,
@@ -2320,7 +2322,7 @@ class Task:
             d.mkdir(parents=True, exist_ok=True)
 
     # -- 持久化
-    def save(self, *, strict=False):
+    def save(self, *, strict=False, revision_state=None):
         if self.material_groups:
             self.materials = ordered_materials(self)
         data = {
@@ -2338,6 +2340,12 @@ class Task:
             "cover_template": self.cover_template,
             "cover_map": self.cover_map,
         }
+        if not self.is_note:
+            # Only persist the operation outcome, never its prompt, arguments or errors.
+            state = revision_state or self.run.state
+            data['revision_run'] = None
+            if self.run.is_revision and state in ('done', 'failed', 'canceled'):
+                data['revision_run'] = dict(state=state, started=self.run.started, finished=self.run.finished)
         try:
             tmp = self.path / (".task-" + uuid.uuid4().hex + ".tmp")
             try:
@@ -2351,7 +2359,7 @@ class Task:
                 raise
 
     @classmethod
-    def load(cls, path: Path) -> "Task | None":
+    def load(cls, path: Path, *, restore_revision=True) -> "Task | None":
         fp = path / "task.json"
         if not fp.exists():
             return None
@@ -2359,7 +2367,11 @@ class Task:
             data = json.loads(fp.read_text("utf-8"))
         except Exception:
             return None
-        t = cls(data.get("id") or path.name, path, data.get("info") or {},
+        # A restored or renamed folder may still contain its previous task ID.
+        # The history list and file endpoints both address workspace entries by folder.
+        saved_id = data.get("id") or path.name
+        task_id = path.name if path.parent == TASKS else saved_id
+        t = cls(task_id, path, data.get("info") or {},
                 kind=data.get("kind") or "report")
         t.opts = data.get("opts") or {}
         t.materials = data.get("materials") or []
@@ -2367,6 +2379,8 @@ class Task:
             t.material_groups = report_groups(data.get("material_groups"))
         t.template = data.get("template") or None
         t.review = data.get("review") or {}
+        if task_id != saved_id and t.review.get('task_id') == saved_id:
+            t.review['task_id'] = task_id
         t.last_usage = data.get("last_usage") or {}
         t.paused = data.get("paused") or None
         t.replay_info = data.get("replay_info") or {}
@@ -2394,8 +2408,40 @@ class Task:
             except (TypeError, ValueError):
                 t.run.pct = 0
             t.last_usage = dict(u)
+        elif restore_revision and not t.is_note:
+            record = data.get('revision_run')
+            if 'revision_run' not in data:
+                record = t.legacy_revision_result()
+            if isinstance(record, dict) and record.get('state') in ('done', 'failed', 'canceled'):
+                t.run.is_revision = True
+                t.run.state = record['state']
+                t.run.exit_code = 0 if t.run.state == 'done' else 1
+                t.run.started = record.get('started')
+                t.run.finished = record.get('finished')
         t.created = data.get("created") or ""
         return t
+
+    def legacy_revision_result(self):
+        # V17 previously recorded the final revision outcome only in the run log.
+        name = self.review.get('file')
+        if not name or not (self.out_dir / Path(name).name).is_file():
+            return None
+        try:
+            with (self.path / '运行记录.log').open('rb') as stream:
+                stream.seek(max(0, stream.seek(0, os.SEEK_END) - 16384))
+                tail = stream.read().decode('utf-8', errors='replace')
+        except OSError:
+            return None
+        for line in reversed(tail.splitlines()):
+            if line.startswith('[error] 已保留原稿。'):
+                return {'state': 'failed'}
+            if line == '[app] 已中止局部修改，原稿保留':
+                return {'state': 'canceled'}
+            if line == '[app] 局部复查完成，已另存修改版和历史记录':
+                return {'state': 'done'}
+            if line.startswith('[') and not line.startswith(('[usage] ', '[phases] ')):
+                break
+        return None
 
     def progress(self) -> dict:
         """进度：产物里程碑优先，写作期用时间估算兜住。
@@ -2413,7 +2459,7 @@ class Task:
         if self.run.started:
             try:
                 started_ts = datetime.fromisoformat(self.run.started).timestamp() - 2
-            except ValueError:
+            except (TypeError, ValueError):
                 started_ts = None
         if out.exists():
             try:
@@ -2441,7 +2487,9 @@ class Task:
             try:
                 # started 是 ISO 字符串（也会写进运行记录），这里必须先转成 datetime
                 started_dt = datetime.fromisoformat(self.run.started)
-                elapsed = max(0.0, (datetime.now() - started_dt).total_seconds())
+                end = self.run.finished if st != 'running' else None
+                end_dt = datetime.fromisoformat(end) if end else datetime.now()
+                elapsed = max(0.0, (end_dt - started_dt).total_seconds())
             except (TypeError, ValueError):
                 elapsed = 0.0
 
@@ -2460,13 +2508,19 @@ class Task:
         elif st == "done":
             complete = docx or pdf
             if complete:
-                pct, stage = 100, "报告已完成"
+                pct = 100
+                stage = '已另存修订版' if self.run.is_revision else '报告已完成'
             else:
                 pct, stage = 98, "完成，但没找到报告文件"
         elif st == "paused":
             pct = min(95, max(self.run.pct, 5))
             reason = self.run.pause_reason or (self.paused or {}).get("reason", "")
             stage = f"已暂停：{reason}" if reason else "已暂停，等待用户操作"
+        elif self.run.is_revision and st in ('running', 'failed', 'canceled'):
+            # 修改副本期间，原稿的 Word/PDF 与本次修改的进度无关。
+            pct = 0
+            stage = {'failed': '局部修改失败，已保留原稿',
+                     'canceled': '局部修改已中止，已保留原稿'}.get(st, self.run.review_stage)
         elif st == "running" and self.run.review_stage:
             pct, stage = 98, self.run.review_stage
         elif st == "canceled":
@@ -2513,7 +2567,8 @@ class Task:
             "complete": complete,
             "review": self.review,
             "export_pdf": export_pdf,
-            "steps": self._progress_steps(st, docx, pdf, export_pdf, complete),
+            "revision": self.run.is_revision,
+            "steps": [] if self.run.is_revision else self._progress_steps(st, docx, pdf, export_pdf, complete),
         }
 
     def _progress_steps(self, st: str, docx: bool, pdf: bool,
@@ -3779,7 +3834,7 @@ def _image_role_hint(name: str, parent: str = "") -> tuple[str, str]:
     """
     text = f"{name} {parent}".lower()
     groups = [
-        ("circuit", ("电路", "原理图", "schematic", "circuit", "multisim", "仿真"), "优先放入实验电路/原理或设计部分"),
+        ("circuit", ("电路", "原理图", "schematic", "circuit", "multisim"), "优先放入实验电路/原理或设计部分"),
         ("waveform", ("波形", "示波", "osc", "wave", "频响", "幅频", "相频"), "优先放入实验结果，配合测量条件和图题"),
         ("data", ("数据", "表", "table", "测量", "记录", "result"), "优先放入实验数据及处理"),
         ("setup", ("装置", "接线", "实物", "setup", "breadboard", "实验图"), "优先放入实验装置/步骤，无法确认时放附录"),
@@ -3927,7 +3982,7 @@ def build_prompt(t: Task, opts: dict) -> str:
     t.selected_course = course.get("key", "default")
     prompt = workflow.prompt(t, opts, CONFIG, driver_for(opts), course, out_docx(t, opts), _write_docx_template_outline)
     import labtools
-    prompt += '\n' + scan_manifest(t) + labtools.prepare(t,opts)
+    prompt += '\n' + scan_manifest(t) + labtools.initialize(t)
     return labtools.attach(t,prompt) if driver_for(opts)=='codex' else prompt
 
 
@@ -5048,6 +5103,132 @@ def publish_note_files(t, staged, final, record, previous):
         raise
 
 
+def ask_model(t, opts, env, workspace, prompt, pages=(), *, reviewing=False):
+    run = t.run
+    if run.cancel_requested:
+        raise InterruptedError
+    limit = run.usage.get('budget', 0)
+    if limit and run.usage['totalTokens'] >= limit:
+        raise ValueError('已达 Token 预算，后续复核未执行。可提高预算后重新复核')
+    run.usage['requests']=run.usage.get('requests',0)+1
+    driver = driver_for(opts)
+    model, effort = opts.get('model', ''), opts.get('effort', '')
+    if reviewing and opts.get('review_model'):
+        model, effort = opts['review_model'], opts.get('review_effort', '')
+    if driver != 'dsh':
+        base = codex_launch_command(find_codex(), workspace, 'read-only') if driver == 'codex' else drivers.discover_wb(CONFIG)[0]
+        command = drivers.command(driver, base, model, effort, workspace)
+        return pdf_review.ask_attached(workspace, prompt, driver, command, env, run, kill_tree, model, pages)
+    command, _ = dsh_launch_command(opts.get('api_key', ''))
+    command = drivers.command(driver, command, model, effort, workspace)
+    cleanup = cleanup_dsh_session if CONFIG.get('cleanup_dsh_session', True) else lambda sid: None
+    return pdf_review.ask_dsh(workspace, prompt, command, dict(env, DSH_PERMISSION_MODE='read-only'),
+                              run, kill_tree, cleanup, timeout=600)
+
+
+def start_revision(t, payload):
+    """Prepare an immutable base and keep the published report available through review."""
+    import tempfile
+    with t.start_lock:
+        if t.is_note or t.run.state in ('running', 'paused') or (t._replay and t._replay.state == 'running'):
+            raise ValueError('请先结束当前任务再修改实验报告')
+        instruction = payload.get('instruction')
+        if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
+            raise ValueError('请输入 1 至 2000 字的修改要求')
+        allowed = ('driver', 'model', 'effort', 'review_model', 'review_effort', 'api_key',
+                   'content_review', 'export_pdf', 'review_pdf', 'image_review')
+        opts = {k: payload.get(k, t.opts.get(k)) for k in allowed if k in payload or k in t.opts}
+        driver = driver_for(opts)
+        opts['model'], opts['effort'] = drivers.selection(driver, opts, dsh_home())
+        normalize_reviews(opts)
+        env = runner_environment(driver, 'workspace-write', opts.get('api_key', ''))
+        original = revisions.current_file(t)
+        original_hash = revisions.digest(original)
+        base = payload.get('base_id')
+        if base:
+            revisions.source_file(t, base)
+        current = revisions.capture_current(t)
+        base = base or current
+        if not base:
+            raise ValueError('请先生成报告')
+        version = input_version(t)
+        run = RunState()
+        run.redact = [t.info[k].strip() for k in ('name', 'cls', 'sid', 'teacher')
+                      if len((t.info.get(k) or '').strip()) >= 2]
+        run.started = datetime.now().isoformat(timespec='seconds')
+        if opts.get('api_key'):
+            run.redact.append(opts['api_key'])
+        run.phase = '局部修改'
+        run.is_revision = True
+        run.review_stage = '正在创建修改副本'
+        run.state = 'running'
+        t.run = run
+
+    def stage(message):
+        if run.cancel_requested:
+            raise InterruptedError
+        run.review_stage = message
+        run.add('app', message)
+
+    def ask(workspace, prompt, pages=(), *, reviewing=True):
+        if reviewing:
+            run.phase = '局部复查'
+        return ask_model(t, opts, env, workspace, prompt, pages, reviewing=reviewing)
+
+    def clean(text):
+        return redact_text(text, run.redact)
+
+    def work():
+        state = 'failed'
+        try:
+            with tempfile.TemporaryDirectory(prefix='rev-', dir=t.work_dir, ignore_cleanup_errors=True) as temp:
+                candidate = Path(temp) / ('实验报告-修订-' + uuid.uuid4().hex[:10] + '.docx')
+                obj, review = revisions.propose(t, base, instruction, candidate, ask, stage, clean)
+                report = dict(file=candidate.name, task_id=t.id, status='skipped', pdf=False, content=review,
+                              driver=driver, model=opts.get('review_model') or opts['model'],
+                              effort=opts.get('review_effort') or opts['effort'], pdf_requested=opts['export_pdf'],
+                              message='已生成修订版 Word', revision=dict(base_id=base, instruction=clean(instruction)))
+                if opts.get('image_review'):
+                    content_review.review_photos(t, candidate, ask, stage, clean, report.setdefault('photos', {}))
+                if opts['export_pdf']:
+                    stage('正在导出修订版 PDF')
+                    result = export_pdf(candidate)
+                    if not result.get('ok'):
+                        raise ValueError('修订稿 PDF 导出失败：' + str(result.get('error', '')))
+                    report.update(pdf=True, cover_pages=result.get('cover_pages', 0), message='已生成修订版 Word 和 PDF')
+                    if opts['review_pdf']:
+                        run.phase = 'PDF 复查'
+                        pdf_review.review(candidate, Path(temp), ask, stage, export_pdf, report, lambda: run.cancel_requested)
+                        if report['status'] not in ('revised', 'passed'):
+                            raise ValueError(report['message'])
+                        revisions.synchronize(candidate, obj)
+                with t.start_lock:
+                    stage('正在检查原稿版本并保存修改')
+                    if version != input_version(t) or revisions.digest(original) != original_hash:
+                        raise ValueError('修改期间材料或 Word 已有变化，请基于当前 Word 重试')
+                    revisions.source_file(t, base)
+                    revisions.publish(t, candidate, obj, report, clean(instruction), base, save_review)
+                    state = 'done'
+                    run.add('app', '局部复查完成，已另存修改版和历史记录')
+        except InterruptedError:
+            run.add('app', '已中止局部修改，原稿保留')
+        except Exception as exc:
+            run.add('error', f'已保留原稿。{exc}')
+        finally:
+            with t.start_lock:
+                if run.cancel_requested and state != 'done':
+                    state = 'canceled'
+                run.exit_code = 0 if state == 'done' else 1
+                run.finished = datetime.now().isoformat(timespec='seconds')
+                t.last_usage = dict(run.usage)
+                save_run_log(t)
+                t.save(revision_state=state)
+                run.state = state
+
+    threading.Thread(target=work, daemon=True).start()
+    return dict(ok=True, started=True)
+
+
 def finish_report(t, target, opts, env):
     run = t.run
     previous = t.review
@@ -5079,21 +5260,7 @@ def finish_report(t, target, opts, env):
 
     started_review=time.monotonic()
     def ask(workspace, prompt, pages=()):
-        limit = run.usage.get('budget', 0)
-        if limit and run.usage['totalTokens'] >= limit:
-            raise ValueError('已达 Token 预算，后续复核未执行。可提高预算后重新复核')
-        run.usage['requests']=run.usage.get('requests',0)+1
-        driver = report['driver']
-        model, effort = report['model'], report['effort']
-        if driver != 'dsh':
-            base = codex_launch_command(find_codex(), workspace, 'read-only') if driver == 'codex' else drivers.discover_wb(CONFIG)[0]
-            command = drivers.command(driver, base, model, effort, workspace)
-            return pdf_review.ask_attached(workspace, prompt, driver, command, env, run, kill_tree, model, pages)
-        command, _ = dsh_launch_command(opts.get('api_key', ''))
-        command = drivers.command(driver, command, model, effort, workspace)
-        cleanup = cleanup_dsh_session if CONFIG.get('cleanup_dsh_session', True) else lambda sid: None
-        return pdf_review.ask_dsh(workspace, prompt, command, dict(env, DSH_PERMISSION_MODE='read-only'),
-                                  run, kill_tree, cleanup, timeout=600)
+        return ask_model(t, opts, env, workspace, prompt, pages, reviewing=True)
 
     try:
         if t.is_note:
@@ -5120,7 +5287,12 @@ def finish_report(t, target, opts, env):
             if opts.get('content_review') and opts.get('_manual'):
                 stage('正在读取历史笔记的扫描材料')
                 scan_manifest(t)
-        archive=acceptance.start(t,target,report)
+        archive = acceptance.start(t, target, report)
+        if not t.is_note:
+            snapshot = revisions.archive(t, archive / '初稿.docx', '生成初稿')
+            report['draft_id'] = snapshot['id']
+            t.save()
+            stage('初稿可打开，正在检查内容和排版')
         if 'content' not in report:
             stage('正在核对笔记章节和数据' if t.is_note else '正在检查模板和测量表')
             content = report['content'] = dict(status='unverified', message='内容核验未完成',
@@ -5134,6 +5306,7 @@ def finish_report(t, target, opts, env):
                     if retry.get('changed'):
                         content['diff'].extend(retry['diff']);content['changed'].extend(retry['changed'])
                         content['partial']=retry.get('partial',False)
+                        content['revised_hash'] = retry['revised_hash']
                 if content.get('partial'):
                     content['message']='已修订部分正文，仍有待确认项'
                 elif content['status'] == 'local':
@@ -5172,16 +5345,25 @@ def finish_report(t, target, opts, env):
             report['message'] = '未启用 PDF 导出，已跳过逐页复核'
             return
         stage('正在用本机 Word 导出 PDF')
+        before_export = revisions.digest(target)
         result = export_pdf(target)
+        if before_export != revisions.digest(target):
+            raise ValueError('导出期间文档已改变，需要重新导出')
         if not result.get('ok'):
             raise RuntimeError('PDF 导出失败，已保留 DOCX。' + str(result.get('error', '')))
         report.update(pdf=True, message='已导出 PDF，未启用逐页复核')
-        if not report.get('content',{}).get('changed'):
-            shutil.copy2(target.with_suffix('.pdf'),archive/'初稿.pdf')
-        else:
-            export_pdf(archive/'初稿.docx')
+        if before_export == report['draft_hash']:
+            shutil.copy2(target.with_suffix('.pdf'), archive / '初稿.pdf')
+        elif not export_pdf(archive / '初稿.docx').get('ok'):
+            (archive / '初稿.pdf').unlink(missing_ok=True)
         if not t.is_note:
+            if before_export != report['content'].get('revised_hash', report['draft_hash']):
+                revisions.mark_external(report)
             report['cover_pages'] = result.get('cover_pages', 0)
+            if report.get('draft_id') and (archive / '初稿.pdf').is_file():
+                revisions.add_pdf(t, report['draft_id'], archive / '初稿.pdf')
+            if report.get('external'):
+                return
         if opts.get('review_pdf', True):
             if report['model']:
                 models, _ = drivers.catalog(report['driver'], dsh_home())
@@ -5222,9 +5404,16 @@ def finish_report(t, target, opts, env):
                     report['previous_available'] = True
         run.usage['reviewSeconds']=round(time.monotonic()-started_review,1)
         report['task_id']=t.id
-        try:acceptance.finish(t,report)
-        except OSError:run.add('error','保存修订记录失败')
+        if not t.is_note and report.get('draft_id'):
+            try:
+                revisions.finish_automatic(t, final, report)
+            except Exception as exc:
+                run.add('error', f'历史版本保存失败：{exc}')
         save_review(t, final)
+        try:
+            acceptance.finish(t, report)
+        except OSError:
+            run.add('error', '保存修订记录失败')
 
 
 def save_review(t, target):
@@ -5251,7 +5440,7 @@ def save_review(t, target):
             report['message'] += '；制作说明同步失败'
             t.run.add('error', f'制作说明同步失败：{exc}')
     try:
-        (t.path / '验收.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), 'utf8')
+        revisions.write_json(t.path / '验收.json', report)
     except OSError as exc:
         t.run.add('error', f'保存复核记录失败：{exc}')
 
@@ -5262,11 +5451,16 @@ def record_manual_pdf(t, src):
     previous = t.review
     if previous.get('content'):
         if previous.get('docx_hash') == pdf_review.file_version(src).hex():
-            for key in ('content', 'driver', 'model', 'effort', 'photos'):
+            for key in ('content', 'driver', 'model', 'effort', 'photos', 'current_id', 'draft_id', 'revision'):
                 if key in previous:
                     report[key] = previous[key]
         else:
             report['content'] = dict(status='unverified', message='正文已变更，先前的内容核验已失效')
+    if not t.is_note and src.is_file():
+        key = revisions.capture_current(t)
+        if key and src == revisions.current_file(t):
+            report['current_id'] = key
+            revisions.add_pdf(t, key, src.with_suffix('.pdf'))
     t.review = report
     save_review(t, src)
     t.save()
@@ -5440,8 +5634,6 @@ def _start_run(t, opts, resume):
             prompt += '优先使用复现截图和运行日志，引用图号、操作记录及关键输出。'
         if driver == 'dsh':
             prompt += '确需人工补充材料才能继续时允许只返回一行 PAUSE: 原因。'
-        if perm == 'danger-full-access':
-            prompt += '允许按用户要求运行 MATLAB 等实验计算程序，结果如实记录，宿主负责报告排版。'
     prompt += acceptance.instruction(opts)
     if opts.get('strategy')=='节省 Token':
         prompt+=' 控制正文冗余，避免复述制作过程，结构和证据说明只列索引。'
@@ -5488,14 +5680,12 @@ def _start_run(t, opts, resume):
     env = runner_environment(driver, perm, api_key)
     if not t.is_note and t.cover_template and not resume and opts.get("export_pdf",True):
         try:
-            t.preflight=acceptance.preflight(t,export_pdf)
+            t.preflight.update(acceptance.preflight(t, export_pdf))
             t.run.add('app','生成前检查 '+str(t.preflight))
         except Exception as exc:
-            t.preflight={'提示':'封面预检未完成'}
+            t.preflight['提示'] = '封面预检未完成'
             t.run.add('app',str(t.preflight))
-    if not t.is_note and getattr(t,'lab',None):
-        t.run.add('app','实验工具 · '+t.lab[1]['status'])
-    def launch_writer(prompt):
+    def launch_writer(prompt, *, after_tools=False):
         if driver == 'codex':
             cmd = codex_launch_command(executable, t.path, perm)
             if not t.is_note and not resume:
@@ -5650,9 +5840,39 @@ def _start_run(t, opts, resume):
                 dm = re.search(r"DONE:\s*(.+?\.docx)", t.run.answer)
                 if code == 0 and not (resume and dm) and not t.run.pause_requested and not t.run.answer.strip().startswith('PAUSE:'):
                     try:
+                        if not after_tools and not resume:
+                            followup = workflow.resolve_tools(t, opts, t.run.answer, prompt)
+                            if followup:
+                                if t.run.cancel_requested:
+                                    raise InterruptedError
+                                budget = t.run.usage.get('budget', 0)
+                                if budget and t.run.usage['totalTokens'] >= budget:
+                                    raise ValueError('已达预算，保留工具记录，未继续写作')
+                                schedule_session_cleanup()
+                                t.run.proc = None
+                                t.run.answer = t.run.wb_text = t.run.streamed_text = ''
+                                t.run.session_id = ''
+                                t.run.event_failed = t.run.wb_success = False
+                                t.run.finished = t.run.exit_code = None
+                                t.run.phase, t.run.review_stage = '写作', ''
+                                prompt_path.write_text(followup, 'utf-8')
+                                if not launch_writer(followup, after_tools=True).get('ok'):
+                                    raise ValueError('工具结果已保存，继续写作失败')
+                                return
+                        if t.run.cancel_requested:
+                            raise InterruptedError
+                        revisions.capture_current(t)
                         workflow.render_report(t, t.run.answer, out_docx(t, opts))
                         t.run.answer = f'DONE: {out_docx(t, opts)}'
                         t.run.add('app', '已使用结构化正文完成本地排版')
+                    except InterruptedError:
+                        t.run.state = 'canceled'
+                        t.run.finished = datetime.now().isoformat(timespec='seconds')
+                        t.last_usage = dict(t.run.usage)
+                        save_run_log(t)
+                        t.save()
+                        schedule_session_cleanup()
+                        return
                     except Exception as exc:
                         code = t.run.exit_code = 1
                         t.run.add('error', f'本地排版失败：{exc}')
@@ -5757,34 +5977,6 @@ def _start_run(t, opts, resume):
         threading.Thread(target=wait, daemon=True).start()
         return {"ok": True, "taskId": t.id, "material_version": t.material_version()}
 
-    if not t.is_note and not resume:
-        import experiment, labtools
-        if experiment.eligible(t,opts):
-            def prepare_experiment():
-                try:
-                    enriched = prompt + experiment.execute(t,opts)
-                    if t.run.cancel_requested:
-                        raise InterruptedError
-                    budget = t.run.usage.get('budget',0)
-                    if budget and t.run.usage['totalTokens'] >= budget:
-                        raise ValueError('总预算已用尽，已保留实验记录，未发起写作请求')
-                    if driver=='codex':
-                        enriched = labtools.attach(t,enriched)
-                    prompt_path.write_text(enriched,'utf8')
-                    t.run.phase='写作'
-                    if t.run.cancel_requested:
-                        raise InterruptedError
-                    if launch_writer(enriched).get('ok'):
-                        return
-                except Exception as exc:
-                    t.run.add('error','实验阶段已取消' if t.run.cancel_requested else str(exc))
-                t.run.finished=datetime.now().isoformat(timespec="seconds")
-                t.last_usage=dict(t.run.usage)
-                t.run.state='canceled' if t.run.cancel_requested else 'failed'
-                save_run_log(t)
-                t.save()
-            threading.Thread(target=prepare_experiment,daemon=True).start()
-            return {"ok":True,"taskId":t.id,"material_version":t.material_version()}
     return launch_writer(prompt)
 
 
@@ -5913,7 +6105,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.__dict__.pop('_payload', None)
             path = unquote(urlparse(self.path).path)
-            match = re.fullmatch(r'/api/task/([^/]+)/(restore|upload|materials/.+|template(?:/remove)?|run|resume|delete|pdf|note/export|replay/start)', path)
+            match = re.fullmatch(r'/api/task/([^/]+)/(restore|revise|upload|materials/.+|template(?:/remove)?|run|resume|delete|pdf|note/export|replay/start)', path)
             tid = match[1] if match else None
             if path in ('/api/cover', '/api/note/task'):
                 tid = self._json_body().get('taskId')
@@ -6009,7 +6201,7 @@ class Handler(BaseHTTPRequestHandler):
             for d in sorted(TASKS.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
                 if not d.is_dir():
                     continue
-                t = Task.load(d)
+                t = Task.load(d, restore_revision=False)
                 if t:
                     items.append({"id": t.id, "kind": t.kind, "info": t.info,
                                   "created": t.created})
@@ -6029,6 +6221,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("任务不存在", 404)
             validate_delivery(t)
             return self._json({"ok": True, "task": t.public()})
+
+        m = re.fullmatch(r'/api/task/([^/]+)/versions', p)
+        if m:
+            t = get_task(m[1])
+            if not t or t.is_note:
+                return self._err('实验报告任务不存在', 404)
+            return self._json(revisions.list_versions(t))
 
         m = re.match(r"^/api/task/([^/]+)/log$", p)
         if m:
@@ -6218,6 +6417,10 @@ class Handler(BaseHTTPRequestHandler):
                 t = new_task(info, kind="notes")
             write_manifest(t)
             return self._json({"ok": True, "task": t.public()})
+
+        if p == '/api/report/task':
+            info = clean_info(self._json_body().get('info') or {})
+            return self._json(dict(ok=True, task=new_task(info).public()))
 
         if p == "/api/cover":
             payload = self._json_body()
@@ -6593,7 +6796,7 @@ class Handler(BaseHTTPRequestHandler):
             if not t or t.run.state not in ("running", "paused"):
                 return self._err("没有正在运行或暂停的任务")
             sid = t.run.session_id or (t.paused or {}).get("session_id") or ""
-            if t.run.state == 'running' and t.run.review_stage:
+            if t.run.state == 'running' and (t.run.review_stage or t.run.phase != '写作'):
                 t.run.cancel_requested = True
                 if t.run.proc and t.run.proc.poll() is None:
                     kill_tree(t.run.proc.pid)
@@ -6619,12 +6822,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("任务不存在", 404)
             return self._json(delete_task(t))
 
+        m = re.fullmatch(r'/api/task/([^/]+)/(revise|version/open)', p)
+        if m:
+            t = get_task(m[1])
+            if not t or t.is_note:
+                return self._err('实验报告任务不存在', 404)
+            body = self._json_body()
+            if m[2] == 'version/open':
+                path = revisions.open_copy(t, body.get('id'), body.get('format', 'docx'))
+                os.startfile(str(path))
+                return self._json(dict(ok=True))
+            return self._json(start_revision(t, body))
+
         m = re.match(r"^/api/task/([^/]+)/restore$", p)
         if m:
             t=get_task(m.group(1))
             if not t or self._json_body().get('archive')!=t.review.get('archive'):
                 return self._err('验收版本已变化，请重新打开任务')
-            try:acceptance.restore(t)
+            try:
+                if not t.is_note:
+                    revisions.capture_current(t)
+                acceptance.restore(t)
             except (ValueError,OSError) as exc:return self._err(str(exc))
             return self._json(dict(ok=True,review=t.review))
 
@@ -6643,7 +6861,10 @@ class Handler(BaseHTTPRequestHandler):
                 "notes": t.note_dir,
             }.get(target)
             if target=='draft' and re.fullmatch('[a-f0-9]{32}',t.review.get('archive','')):
-                path=t.work_dir/'修订记录'/t.review['archive']/'初稿.docx'
+                if t.review.get('draft_id'):
+                    path = revisions.open_copy(t, t.review['draft_id'], 'docx')
+                else:
+                    path = t.work_dir / '修订记录' / t.review['archive'] / '初稿.docx'
             if target == "notes_readme":
                 path = t.note_dir / "README.md"
                 if not path.is_file():
@@ -6853,7 +7074,7 @@ def open_window(url: str):
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
-    profile = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "ReportWriter" / "edge-profile"
+    profile = DATA_ROOT / "edge-profile"
     for e in edge_paths:
         if Path(e).exists():
             try:

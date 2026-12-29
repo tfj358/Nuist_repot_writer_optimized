@@ -61,8 +61,7 @@ function Read-Config {
         foreach ($p in $obj.PSObject.Properties) { $hash[$p.Name] = $p.Value }
         return $hash
     } catch {
-        Warn "config.json 读不动（$($_.Exception.Message)），按「没有配置」继续"
-        return @{}
+        Die "无法读取 config.json。请修复或从备份恢复后重新安装。"
     }
 }
 
@@ -213,9 +212,9 @@ if ($HasAccount) {
 # ---------- 3. skill ----------
 Step '检查 nuist-stem-lab-report skill'
 $SkillCandidates = @()
-$SkillCandidates += (Join-Path $Root 'skill\nuist-stem-lab-report')
 $cfgSkill = Expand-Path $cfg['skill_root']
 if ($cfgSkill) { $SkillCandidates += $cfgSkill }
+$SkillCandidates += (Join-Path $Root 'skill\nuist-stem-lab-report')
 $SkillCandidates += (Join-Path $env:USERPROFILE '.agents\skills\nuist-stem-lab-report')
 
 $Skill = $null
@@ -232,9 +231,9 @@ if ($Skill) {
 
 Step '检查 exam-cram-notes skill'
 $NoteSkillCandidates = @()
-$NoteSkillCandidates += (Join-Path $Root 'skill\exam-cram-notes')
 $cfgNoteSkill = Expand-Path $cfg['note_skill_root']
 if ($cfgNoteSkill) { $NoteSkillCandidates += $cfgNoteSkill }
+$NoteSkillCandidates += (Join-Path $Root 'skill\exam-cram-notes')
 $NoteSkillCandidates += 'D:\Code\skills\note\exam-cram-notes'
 $NoteSkillCandidates += (Join-Path $env:USERPROFILE '.agents\skills\exam-cram-notes')
 
@@ -363,13 +362,9 @@ Ok "工作区：$WorkRoot"
 Step '写入 config.json'
 $patch = [ordered]@{
     python       = $PyForConfig
-    vendor       = 'vendor'
     skill_root   = (Portable-ChildPath $Skill)
     note_skill_root = (Portable-ChildPath $NoteSkill)
     work_root    = $WorkRoot
-    timeout      = 2700
-    port         = 8791
-    open_browser = $true
 }
 if ($Dsh) { $patch['dsh'] = $Dsh }
 
@@ -377,21 +372,23 @@ $patchFile = Join-Path ([IO.Path]::GetTempPath()) ("rw_patch_{0}.json" -f ([guid
 ($patch | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $patchFile -Encoding UTF8
 
 $pyPatch = @'
-import json, os, sys
+import json, os, sys, tempfile
 base, patch = sys.argv[1], sys.argv[2]
 data = {}
 if os.path.exists(base):
-    try:
-        with open(base, encoding='utf-8-sig') as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
+    with open(base, encoding='utf-8-sig') as f:
+        data = json.load(f)
 with open(patch, encoding='utf-8-sig') as f:
     data.update(json.load(f))
+for key, default in dict(vendor='vendor', timeout=2700, port=8791, open_browser=True).items():
+    data.setdefault(key, default)
 if not data.get('dsh'):
     data.pop('dsh', None)
-with open(base, 'w', encoding='utf-8', newline='\n') as f:
-    f.write(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+with tempfile.TemporaryDirectory(dir=os.path.dirname(base)) as temp:
+    candidate = os.path.join(temp, 'config.json')
+    with open(candidate, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+    os.replace(candidate, base)
 print('keys:', ', '.join(sorted(data)))
 '@
 $cfgWrite = Invoke-Native $Python (@($PyArgs) + @('-c', $pyPatch, $ConfigPath, $patchFile))

@@ -25,7 +25,7 @@ def options(opts, previous):
         ("sim_cross",(True,False)),
         ("lab_mode", ("自动","智能仿真","ModelSim","ngspice","Multisim","本地求解","仅设计图","关闭")),
         ("strategy", ("均衡", "节省 Token", "质量优先", "自定义")),
-        ("detail", ("标准", "精简", "详细", "跟随模板")),
+        ("detail", ("自动", "标准", "精简", "详细", "跟随模板")),
         ("content_rounds", (1, 2)),
         ("layout_rounds", (1, 2)),
     ]:
@@ -48,6 +48,7 @@ def instruction(opts):
         + length
         + "。"
         + {
+            "自动": "遵循教师模板，根据有效证据和问题复杂度分配篇幅，重点展开推理和结果的解释，避免重复。",
             "精简": "保留每项必做内容的关键推导、证据和结论，压缩背景和重复步骤。",
             "标准": "每项任务说明方法依据、关键过程、结果与原因。图表配合具体数据分析，避免只给结论。",
             "详细": "展开关键推导、参数选择、边界条件、典型数据复算和局限。缺少实测时可补充有依据的理论推演，注明条件。",
@@ -84,9 +85,12 @@ def start(task, target, report):
 
 
 def finish(task, report):
-    if not report.get("archive"):
+    if report.get("revision"):
+        folder = task.work_dir / "报告版本" / report["current_id"]
+    elif report.get("archive"):
+        folder = task.work_dir / "修订记录" / report["archive"]
+    else:
         return
-    folder = task.work_dir / "修订记录" / report["archive"]
     if not folder.is_dir():
         return
     save(folder / "内容修订记录.json", report.get("content", {}))
@@ -234,11 +238,6 @@ def summary(task):
     import labtools
     if task.template and str(task.template.get('path','')).lower().endswith('.pdf'):
         info.append('PDF 首页题头' if labtools.inline_title(task) else 'PDF 参考＋独立封面')
-    if labtools.discover("vsim"):info.append("已检测到 ModelSim")
-    import bench14
-    if bench14.spice():info.append("已检测到 ngspice")
-    import multisim16
-    if multisim16.helper():info.append("已检测到 Multisim COM")
     if task.cover_template and (task.path / task.cover_template).is_file():
         try:
             path = task.path / task.cover_template

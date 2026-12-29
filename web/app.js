@@ -72,9 +72,44 @@ function switchMode(mode) {
   }
 }
 
+function storedPreference(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    return saved && typeof saved === 'object' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function modelDefaults(driver, notes) {
+  // Retain different model choices saved by earlier versions of the two pages.
+  const report = storedPreference('reportwriter.' + driver) || {};
+  return notes ? storedPreference('reportwriter.notes.' + driver) || report : report;
+}
+
+function fillModels(models, select, selected, query = '', fallback = '沿用执行器默认设置') {
+  const options = [new Option(fallback, '')];
+  const search = query.trim().toLowerCase();
+  for (const model of models) {
+    const name = model.name + ' · ' + model.id;
+    if (model.id === selected || name.toLowerCase().includes(search)) {
+      options.push(new Option(name, model.id));
+    }
+  }
+  select.replaceChildren(...options);
+  select.value = models.some(model => model.id === selected) ? selected : '';
+}
+
+function fillEfforts(models, source, target, value = '') {
+  const labels = {off:'关闭', none:'关闭', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'最高', ultra:'Ultra'};
+  const levels = models.find(model => model.id === source.value)?.efforts || [];
+  target.replaceChildren(new Option('沿用默认设置', ''),
+    ...levels.map(level => new Option(labels[level] ? labels[level] + ' · ' + level : level, level)));
+  target.value = levels.includes(value) ? value : '';
+}
+
 function createModelControls(taskState) {
   const notes = taskState === noteState;
-  const preferencePrefix = notes ? 'reportwriter.notes.' : 'reportwriter.';
   let models = [];
   let modelSeq = 0;
   let loading = false;
@@ -108,7 +143,7 @@ function createModelControls(taskState) {
       updateNotePermWarn();
     } else {
       updatePermWarn();
-      if (!state.running) $('runHint').textContent = '会启动 ' + driverLabel() + '，读取 skill 和实验材料';
+      if (!state.running) $('runHint').textContent = '使用 ' + driverLabel() + ' · Ctrl + Enter 开始';
     }
     footer.textContent = driverLabel() + (notes ? ' · exam-cram-notes' : ' · nuist-stem-lab-report');
   }
@@ -135,31 +170,11 @@ function createModelControls(taskState) {
     }
   }
 
-  function modelPreferenceKey() {
-    return preferencePrefix + driver.value;
-  }
-
-  function savedModel() {
-    try {
-      return JSON.parse(localStorage.getItem(modelPreferenceKey()) || '{}') || {};
-    } catch {
-      return {};
-    }
-  }
-
   function modelSelection() {
     const selection = { model: modelSelect.value, effort: effortSelect.value };
     selection.review_model = reviewModel.value;
     selection.review_effort = reviewEffort.value;
     return selection;
-  }
-
-  function rememberModel() {
-    try {
-      localStorage.setItem(modelPreferenceKey(), JSON.stringify(modelSelection()));
-    } catch {
-      // 浏览器禁用存储时，本次选择仍然有效。
-    }
   }
 
   function lockModelControls(locked) {
@@ -170,7 +185,7 @@ function createModelControls(taskState) {
     }
   }
 
-  async function loadModels(selection = savedModel()) {
+  async function loadModels(selection = modelDefaults(driver.value, notes)) {
     const seq = ++modelSeq;
     loading = true;
     modelSelect.replaceChildren(new Option('加载中…', ''));
@@ -212,25 +227,11 @@ function createModelControls(taskState) {
   }
 
   function populateModels(selected = modelSelect.value) {
-    const query = search.value.trim().toLowerCase();
-    const options = [new Option('沿用执行器默认设置', '')];
-    for (const model of models) {
-      const name = model.name + ' · ' + model.id;
-      if (model.id === selected || name.toLowerCase().includes(query)) {
-        options.push(new Option(name, model.id));
-      }
-    }
-    modelSelect.replaceChildren(...options);
-    modelSelect.value = models.some(m => m.id === selected) ? selected : '';
+    fillModels(models, modelSelect, selected, search.value);
   }
 
   function renderEfforts(value = '', source = modelSelect, target = effortSelect) {
-    const model = models.find(m => m.id === source.value);
-    const labels = {off:'关闭', none:'关闭', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'最高', ultra:'Ultra'};
-    const levels = model?.efforts || [];
-    const options = levels.map(level => new Option(labels[level] + ' · ' + level, level));
-    target.replaceChildren(new Option('沿用默认设置', ''), ...options);
-    target.value = levels.includes(value) ? value : '';
+    fillEfforts(models, source, target, value);
   }
 
   function updateModelHint() {
@@ -258,16 +259,12 @@ function createModelControls(taskState) {
   modelSelect.onchange = () => {
     renderEfforts();
     updateModelHint();
-    rememberModel();
   };
-  effortSelect.onchange = rememberModel;
   reviewModel.onchange = () => {
     renderEfforts('', reviewModel, reviewEffort);
     reviewEffort.disabled = !reviewModel.value;
-    rememberModel();
     updateModelHint();
   };
-  reviewEffort.onchange = rememberModel;
   driver.onchange = () => {
     updateDriverUI();
     loadModels();
@@ -276,7 +273,7 @@ function createModelControls(taskState) {
   apiKey.addEventListener('input', refreshAuthLine);
   return {
     driverLabel, updateDriverUI, refreshAuthLine, loadModels, modelSelection,
-    lockModelControls, rememberModel, updateModelHint,
+    lockModelControls, updateModelHint,
     get loading() { return loading; },
   };
 }
@@ -358,7 +355,7 @@ async function launchOnce(action) {
 
 async function api(path, opts = {}) {
   if (opts.method === 'POST') {
-    const match = path.match(/^\/api\/task\/([^/]+)\/(upload|materials|template|run|resume|replay\/start|note\/export)/);
+    const match = path.match(/^\/api\/task\/([^/]+)\/(upload|materials|template|run|resume|revise|replay\/start|note\/export)/);
     const tid = match?.[1] || (path === '/api/cover' ? state.taskId : path === '/api/note/task' ? noteState.taskId : null);
     if (versions.has(tid)) opts.headers = {...opts.headers, 'X-Material-Version': versions.get(tid)};
   }
@@ -380,6 +377,9 @@ async function api(path, opts = {}) {
 
 function setState(pill, text) {
   $('card2').inert = pill === 'running';
+  $('reportDraft').hidden = true;
+  state.previewVersion = '';
+  $('revisionPanel').inert = pill === 'running' || pill === 'paused';
   const p = $('statePill');
   p.dataset.state = pill;
   p.textContent = text;
@@ -475,6 +475,7 @@ function fillCoverFromHistory(index) {
   const r = state.coverHistory[Number(index)];
   if (!r) return;
   const map = {
+    number: 'fNumber', college: 'fCollege', major: 'fMajor',
     course: 'fCourse', title: 'fTitle', name: 'fName', cls: 'fCls',
     sid: 'fSid', teacher: 'fTeacher', school: 'fSchool',
   };
@@ -675,10 +676,8 @@ async function makeCover(silent = false) {
     const course = data.task.info.course || '';
     $('coverState').textContent = `已生成 · ${kind}${course ? ' · ' + course : ''}`;
     $('card2').classList.remove('disabled');
-    $('card3').classList.remove('disabled');
-    enableReplayCard(true);
     loadReplayEnv();
-    if (!silent) toast('封面已生成，可以拖入实验材料了');
+    if (!silent) toast('已生成封面');
     return state.taskId;
   } catch (e) {
     toast(`生成封面失败：${e.message}`);
@@ -972,19 +971,23 @@ function applyTask(task, restore = false) {
   renderTemplate();
   setUsage((task.run && task.run.usage) || null);
   const o = task.opts || {};
+  resetRevisions();
   $('fOutName').value = o.outname || '';
+  closeAdvanced('f');
   $('fPdf').checked = o.export_pdf !== false;
   $('fReview').checked = $('fPdf').checked && o.review_pdf !== false;
   $('fContent').checked = o.content_review !== false;
   setQuality('f',o);
-    $('fBudget').value = o.token_budget || '';
+  state.tokenBudget = Number(o.token_budget || 0);
+  state.simBudget = Number(o.sim_budget || 0);
   $('fCourseKey').value = o.course_key || 'auto';
   $('fPermission').value = o.permission_mode || 'workspace-write';
   $('fPhotos').checked = !!o.image_review;
   $('fApiKey').value = '';
   if (restore) {
-    $('fDriver').value = o.driver || 'dsh';
-    reportModels.loadModels(o);
+    state.hasSettings = !!o.driver;
+    $('fDriver').value = o.driver || state.defaultDriver;
+    reportModels.loadModels(o.driver ? o : undefined);
   }
   reportModels.updateDriverUI();
   reportModels.updateModelHint();
@@ -992,14 +995,11 @@ function applyTask(task, restore = false) {
   const draft = reportDrafts.get(task.id);
   $('fExtra').value = draft?.extra ?? o.extra ?? '';
   $('pasteText').value = draft?.paste ?? o.paste_text ?? '';
-  $('card3').classList.toggle('disabled', !task.cover);
-  if (!task.cover) $('coverState').textContent = '尚未生成';
+  if (!task.cover) $('coverState').textContent = '';
   if (task.cover) {
     const kind = state.coverTemplate ? '课程模板' : '内置模板';
     $('coverState').textContent = `已生成 · ${kind}${task.info.course ? ' · ' + task.info.course : ''}`;
     $('card2').classList.remove('disabled');
-    $('card3').classList.remove('disabled');
-    enableReplayCard(true);
   }
   if (state.coverTemplate) {
     const custom = document.querySelector('input[name="tplMode"][value="custom"]');
@@ -1029,6 +1029,7 @@ async function replayLog(task) {
   let lines = [];
   let runState = (task.run && task.run.state) || '';
   let pauseReason = (task.run && task.run.pause_reason) || '';
+  let {progress, files = []} = task;
   try {
     const d = await api(`/api/task/${task.id}/log?from=0`);
     lines = d.lines || [];
@@ -1037,7 +1038,8 @@ async function replayLog(task) {
     if (state.taskId !== task.id || state.running) return;
     state.logSeq = d.total || 0;
     if (d.usage) setUsage(d.usage);
-    if (d.progress && (d.state === 'running' || d.progress.pct > 0)) setProgress(d.progress);
+    progress = d.progress ?? progress;
+    files = d.files ?? files;
     if (lines.length) {
       $('logbox').hidden = false;
       $('log').textContent = '';
@@ -1058,6 +1060,7 @@ async function replayLog(task) {
   }
 
   if (state.taskId !== task.id || state.running) return;
+  if (progress && (progress.revision || runState === 'running' || progress.pct > 0)) setProgress(progress);
   if (runState === 'running') {
     state.running = true;
     $('card2').inert = true;
@@ -1069,13 +1072,16 @@ async function replayLog(task) {
     return;
   }
   state.running = false;
-  const files = task.files || [];
   if (runState === 'paused') {
     resetRunUI('paused', '已暂停');
     showPaused(pauseReason);
+  } else if (files.length && progress?.revision && ['failed', 'canceled'].includes(runState)) {
+    if (runState === 'failed') resetRunUI('failed', '修改失败');
+    else resetRunUI('idle', '修改已中止');
+    showRetainedResult(files, progress.review, runState, true);
   } else if (files.length) {
-    showResult(files, task.progress?.review);
-    resetRunUI('done', task.progress?.complete === false ? '部分完成' : '已完成');
+    showResult(files, progress?.review);
+    resetRunUI('done', progress?.complete === false ? '部分完成' : '已完成');
   } else {
     resetRunUI('idle', '未开始');
   }
@@ -1097,12 +1103,25 @@ function uploadFiles(fileList) {
   if (files.length) return editMaterials(() => importFiles(files));
 }
 
+async function ensureReportTask() {
+  if (state.taskId) return state.taskId;
+  try {
+    const {task} = await api('/api/report/task', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({info: readInfo()}),
+    });
+    state.taskId = task.id;
+    refreshMaterials(task);
+    return task.id;
+  } catch (error) {
+    toast('创建材料草稿失败：' + error.message, 5000);
+    return null;
+  }
+}
+
 async function importFiles(files) {
   if (!files.length) return;
-  if (!state.taskId) {
-    const tid = await makeCover(true);
-    if (!tid) return;
-  }
+  if (!await ensureReportTask()) return;
   const fd = new FormData();
   files.forEach((f) => fd.append('files', f, f.name));
   toast(`正在解析 ${files.length} 个文件…`, 8000);
@@ -1123,10 +1142,7 @@ async function readFolder() {
     $('folderPath').focus();
     return;
   }
-  if (!state.taskId) {
-    const tid = await makeCover(true);
-    if (!tid) return;
-  }
+  if (!await ensureReportTask()) return;
   toast('正在读取文件夹…', 12000);
   try {
     const data = await api(`/api/task/${state.taskId}/materials/paths`, {
@@ -1158,10 +1174,7 @@ async function importTemplate(file) {
     toast('模板只支持 DOCX / DOC / DOTX / PDF');
     return;
   }
-  if (!state.taskId) {
-    const tid = await makeCover(true);
-    if (!tid) return;
-  }
+  if (!await ensureReportTask()) return;
   const fd = new FormData();
   fd.append('file', file, file.name);
   toast('正在解析模板…', 8000);
@@ -1194,17 +1207,17 @@ async function runTask() {
   if (state.running) return;
   if (rstate.running) return toast('自动复现进行中，等复现结束再开始写报告');
   if (noteState.running) return toast('复习笔记正在生成中，等它结束再开始写报告');
+  const paste = $('pasteText').value.trim();
+  if (!state.materials.length && !paste) {
+    toast('还没有实验内容：拖入材料，或把文字粘到文本框里');
+    return;
+  }
   const info = readInfo();
   if (!validate(info)) return;
   if (!state.taskId || state.coverKey !== coverKey(info)) {
     let ready = false;
     await editMaterials(async () => { ready = !!await makeCover(true); });
     if (!ready) return;
-  }
-  const paste = $('pasteText').value.trim();
-  if (!state.materials.length && !paste) {
-    toast('还没有实验内容：拖入材料，或把文字粘到文本框里');
-    return;
   }
   state.pasteAtRun = paste;
   const permission = $('fPermission').value;
@@ -1216,6 +1229,7 @@ async function runTask() {
   $('logbox').hidden = false;
   $('log').textContent = '';
   $('result').hidden = true;
+  $('revisionText').value = '';
   $('pauseBox').hidden = true;
   resetProgress();
   const wantPdf = $('fPdf').checked;
@@ -1236,7 +1250,6 @@ async function runTask() {
   state.logSeq = 0;
   setState('running', '写作中…');
   $('logState').textContent = '启动中…';
-  reportModels.rememberModel();
   $('fDriver').disabled = true;
   reportModels.lockModelControls(true);
   $('btnRun').disabled = true;
@@ -1256,7 +1269,7 @@ async function runTask() {
         review_pdf: $('fReview').checked,
         content_review: $('fContent').checked,
         image_review: $('fPhotos').checked,
-        token_budget: $('fBudget').value,
+        token_budget: state.tokenBudget || 0,
         ...qualityOptions('f'),
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
@@ -1267,7 +1280,7 @@ async function runTask() {
         extra: $('fExtra').value.trim(),
       }),
     });
-    state.running = true;
+    state.hasSettings = true;
     pollLog();
   } catch (e) {
     state.running = false;
@@ -1302,7 +1315,6 @@ async function resumeTask() {
   }
   $('pauseBox').hidden = true;
   $('result').hidden = true;
-  reportModels.rememberModel();
   $('fDriver').disabled = true;
   reportModels.lockModelControls(true);
   $('btnRun').disabled = true;
@@ -1340,7 +1352,7 @@ async function resumeTask() {
         review_pdf: $('fReview').checked,
         content_review: $('fContent').checked,
         image_review: $('fPhotos').checked,
-        token_budget: $('fBudget').value,
+        token_budget: state.tokenBudget || 0,
         ...qualityOptions('f'),
         outname: $('fOutName').value.trim(),
         permission_mode: permission,
@@ -1428,11 +1440,18 @@ function pollLog() {
       state.logSeq = data.total;
     }
     state.lastFiles = data.files || [];
+    state.revising = data.progress?.revision ?? state.revising;
     if (data.progress) setProgress(data.progress);
     setUsage(data.usage);
+    const draft = data.progress?.review?.draft_id;
+    if (data.state === 'running' && (data.progress?.pct >= 96 || draft) &&
+        ($('reportDraft').hidden || (draft && draft !== state.previewVersion && !state.revising))) {
+      refreshVersions(true, draft);
+    }
     if (data.state !== 'running') {
       state.running = false;
       if (data.state === 'done') {
+        if (state.revising) $('revisionText').value = '';
         resetRunUI('done', data.progress?.complete === false ? '部分完成' : '已完成');
         showResult(data.files || [], data.progress?.review);
       } else if (data.state === 'paused') {
@@ -1441,9 +1460,18 @@ function pollLog() {
       } else if (data.state === 'canceled') {
         resetRunUI('idle', '已中止');
       } else {
-        resetRunUI('failed', '失败');
+        resetRunUI('failed', state.revising ? '修改失败' : '失败');
         $('logState').textContent = '失败，看日志最后几行';
       }
+      if (['failed', 'canceled'].includes(data.state)) {
+        if (data.files?.length) {
+          showRetainedResult(data.files, data.progress?.review, data.state, state.revising);
+        } else if (state.revising) {
+          $('result').hidden = false;
+          refreshVersions();
+        }
+      }
+      state.revising = false;
     }
   });
 }
@@ -1530,29 +1558,34 @@ function setProgress(p) {
   const pct = Math.max(0, Math.min(100, Math.round(p.pct || 0)));
   // 兼容旧版后端：没有 complete 字段时，只有任务成功结束且到 100% 才算完成
   const complete = !!p.complete || (pct >= 100 && p.state === 'done');
+  const hidePercent = p.revision && !complete;
   const bad = p.state === 'failed' || p.state === 'canceled';
   const paused = p.state === 'paused';
   box.hidden = false;
   box.classList.toggle('full', complete);
   box.classList.toggle('bad', bad);
   box.classList.toggle('paused', paused);
-  box.setAttribute('aria-valuenow', String(pct));
+  if (hidePercent) box.removeAttribute('aria-valuenow');
+  else box.setAttribute('aria-valuenow', String(pct));
+  $('ppct').hidden = $('pfill').parentElement.hidden = !!hidePercent;
+  $('psteps').hidden = !!p.revision;
   $('pfill').style.width = pct + '%';
   $('ppct').textContent = pct + '%';
   if (p.state === 'running' && p.review?.file) $('btnPause').hidden = true;
-  $('pstage').textContent = complete ? '✅ 报告已完成' : (p.stage || '');
+  $('pstage').textContent = complete ? '✅ ' + (p.stage || '报告已完成') : (p.stage || '');
 
   const meta = [];
   if (p.elapsed) meta.push(`已用时 ${formatDuration(p.elapsed)}`);
-  if (p.state === 'running' && !complete && pct < 90) {
+  if (!p.revision && p.state === 'running' && !complete && pct < 90) {
     // 写作阶段没有真实百分比，按预计总时长 9 分钟给出剩余时间
     const left = Math.max(0, 540 - (p.elapsed || 0));
     meta.push(left > 60 ? `预计还要约 ${Math.ceil(left / 60)} 分钟` : '快好了');
   }
-  if (complete) meta.push('报告文件已生成');
+  if (complete) meta.push(p.revision ? '原稿可在历史版本中查看' : '报告文件已生成');
   $('pmeta').textContent = meta.join(' · ');
 
-  updateTopProgress(pct, complete, bad, paused);
+  if (hidePercent) $('topProgress').hidden = true;
+  else updateTopProgress(pct, complete, bad, paused);
   renderSteps(p.steps || []);
 }
 
@@ -1588,7 +1621,7 @@ function resetRunUI(pill, text) {
   } else if (pill === 'paused') {
     $('runHint').textContent = '已暂停；补充材料或完成操作后，点「继续写报告」';
   } else {
-    $('runHint').textContent = '使用所选驱动读取材料并撰写报告';
+    $('runHint').textContent = '使用 ' + reportModels.driverLabel() + ' · Ctrl + Enter 开始';
   }
 }
 
@@ -1598,28 +1631,98 @@ function showPaused(reason) {
 }
 
 function qualityOptions(p) {
-  return {...(p==='f'?{lab_mode:$('fLabMode').value,circuit_mode:$('fCircuitMode').value,sim_cross:$('fCross').checked,sim_cycles:Number($('fSimCycles').value),sim_budget:Number($('fSimBudget').value||0),cover_mode:$('fCoverMode').value}:{}),strategy:$(p+'Strategy').value, detail:$(p+'Detail').value,
-    content_rounds:Number($(p+'ContentRounds').value), layout_rounds:Number($(p+'LayoutRounds').value)};
+  const opts = {
+    strategy: $(p+'Strategy').value,
+    detail: $(p+'Detail').value,
+    content_rounds: Number($(p+'ContentRounds').value),
+    layout_rounds: Number($(p+'LayoutRounds').value),
+  };
+  if (p === 'f') Object.assign(opts, {
+    lab_mode: $('fLabMode').value,
+    circuit_mode: $('fCircuitMode').value,
+    sim_cross: $('fCross').checked,
+    sim_cycles: Number($('fSimCycles').value),
+    sim_budget: state.simBudget || 0,
+    cover_mode: $('fCoverMode').value,
+  });
+  return opts;
 }
-function setQuality(p,o={}) {
-  if(p==='f') { $('fCircuitMode').value=o.circuit_mode||'跟随题意';$('fCross').checked=!!o.sim_cross;$('fSimCycles').value=o.sim_cycles||512; }
-  if(p==='f'){$('fSimBudget').value=o.sim_budget||'';$('fLabMode').value=o.lab_mode||'自动';$('fCoverMode').value=o.cover_mode||'自动';}
-  $(p+'Strategy').value=o.strategy||'均衡'; $(p+'Detail').value=o.detail||'标准';
-  $(p+'ContentRounds').value=o.content_rounds||1; $(p+'LayoutRounds').value=o.layout_rounds||1;
+
+function setQuality(p, opts = {}) {
+  if (p === 'f') {
+    $('fCircuitMode').value = opts.circuit_mode || '跟随题意';
+    $('fCross').checked = !!opts.sim_cross;
+    $('fSimCycles').value = opts.sim_cycles || 512;
+    $('fLabMode').value = opts.lab_mode || '自动';
+    $('fCoverMode').value = opts.cover_mode || '自动';
+  }
+  $(p+'Strategy').value = opts.strategy || '均衡';
+  $(p+'Detail').value = opts.detail || (p === 'f' ? '自动' : '标准');
+  $(p+'ContentRounds').value = opts.content_rounds || 1;
+  $(p+'LayoutRounds').value = opts.layout_rounds || 1;
   qualityPreview(p);
 }
-function qualityPreview(p) {
-  const q=qualityOptions(p);
-  $(p+'Preflight').textContent='生成前检查 · '+(p==='f'&&state.qualitySummary?state.qualitySummary+' · ':'')+''+q.strategy+' · '+q.detail+' · '+(p==='f'?'PDF 首页 '+q.cover_mode+' · 实验工具 '+q.lab_mode+' · '+q.circuit_mode+(q.sim_cross?' · 双引擎对照':''):'按所选章节核对来源与公式')+' · 已启用的复核保持不变';
+
+function closeAdvanced(p) {
+  const panel = $(p+'Advanced');
+  panel.open = false;
+  for (const section of panel.querySelectorAll('details')) section.open = false;
 }
-for(const id of ['fLabMode','fCoverMode','fCircuitMode','fCross']) $(id).onchange=()=>qualityPreview('f');
-for(const p of ['f','n']) {
-  $(p+'Strategy').onchange=()=>{
-    if($(p+'Strategy').value==='质量优先') $(p+'ContentRounds').value=$(p+'LayoutRounds').value=2;
+
+function qualityPreview(p) {
+  const options = qualityOptions(p);
+  const parts = [options.strategy, options.detail + '篇幅'];
+  if (p === 'f') {
+    const mode = options.lab_mode;
+    const digital = ['自动', '智能仿真', 'ModelSim', '本地求解', '仅设计图'].includes(mode);
+    const analog = ['自动', '智能仿真', 'ngspice', 'Multisim', '仅设计图'].includes(mode);
+    $('fSimCycles').closest('label').hidden = !digital;
+    $('fCircuitMode').closest('label').hidden = !analog;
+    $('fCross').closest('label').hidden = !analog || ['Multisim', '仅设计图'].includes(mode);
+    $('labHint').textContent = mode === '关闭' ? '本次仅使用材料和通用分析工具。'
+      : '自动模式按任务要求和已有证据选用工具。指定软件需要在本机可用。';
+    parts.push('实验工具 ' + mode);
+    if (state.qualitySummary) parts.push(state.qualitySummary);
+  }
+  $(p+'Preflight').textContent = parts.join(' · ');
+}
+
+for (const id of ['fLabMode', 'fCoverMode', 'fCircuitMode', 'fCross']) {
+  $(id).onchange = () => qualityPreview('f');
+}
+for (const p of ['f', 'n']) {
+  $(p+'Strategy').onchange = () => {
+    const strategy = $(p+'Strategy').value;
+    if (strategy !== '自定义') {
+      $(p+'ContentRounds').value = $(p+'LayoutRounds').value = strategy === '质量优先' ? 2 : 1;
+    }
     qualityPreview(p);
   };
-  $(p+'Detail').onchange=()=>qualityPreview(p);qualityPreview(p);
+  $(p+'Detail').onchange = () => qualityPreview(p);
+  qualityPreview(p);
 }
+
+function describeChange(change) {
+  const {key, before, after, reason} = change;
+  const title = [key, Array.isArray(reason) ? reason.join('、') : reason].filter(Boolean).join(' · ');
+  if (change.original_formula && change.word_math?.objects) return title + ' · 已核对 Word 公式对象';
+  if (!Array.isArray(before) || !Array.isArray(after)) {
+    return before === after ? title : title + ' · ' + before + ' → ' + after;
+  }
+  const changes = [];
+  for (const [index, row] of before.entries()) {
+    if (!Array.isArray(row)) continue;
+    for (const [column, value] of row.entries()) {
+      const updated = after[index]?.[column];
+      if (value !== updated) {
+        const label = before[0]?.[column] || '第 ' + (column + 1) + ' 列';
+        changes.push('第 ' + (index + 1) + ' 行 ' + label + ' ' + value + ' → ' + updated);
+      }
+    }
+  }
+  return [title, ...changes].join(' · ');
+}
+
 function showReview(result, review = {}) {
   result.hidden = !review.message;
   const warning = review.partial || review.content?.partial || [review.status, review.content?.status, review.photos?.status]
@@ -1643,16 +1746,26 @@ function showReview(result, review = {}) {
   extra('未采纳的修订段落',review.content?.rolled_back);
   extra('图表渲染',review.charts?.map(x=>x.caption+' · '+x.engine));
   extra('材料缺失',review.content?.checks?.filter(x=>x.category==='missing').map(x=>x.item+' · '+x.evidence));
-  extra('已修订正文',review.content?.diff?.map(x=>x.key+' '+x.reason.join('、')+' · '+x.before+' → '+x.after));
+  extra('修改记录', review.content?.diff?.map(describeChange));
   extra('排版操作',review.changes?.map?.(x=>JSON.stringify(x)));
   if(review.archive && review.task_id && !review.previous_available){
     for(const action of ['open','restore']){
       const btn=document.createElement('button');btn.type='button';btn.className='btn';
       btn.textContent=action==='open'?'查看初稿':'恢复初稿';
       btn.onclick=async()=>{
+        if (action === 'open' && review.draft_id && review.task_id === state.taskId) {
+          return openVersion(review.draft_id, 'docx');
+        }
         if(action==='restore'&&!confirm('将备份当前版本并恢复 Word 初稿，PDF 需要重新导出。'))return;
         try{const a=await api('/api/task/'+review.task_id+'/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:'draft',archive:review.archive})});
-          if(a.review)showReview(result,a.review);
+          if (a.review) {
+            if (result.id === 'reviewResult') {
+              const {task} = await api('/api/task/' + review.task_id);
+              if (task.id === state.taskId) showResult(task.files || [], task.progress?.review || a.review);
+            } else {
+              showReview(result, a.review);
+            }
+          }
         }catch(e){toast(e.message);}
       };result.append(btn);
     }
@@ -1676,7 +1789,7 @@ function showReview(result, review = {}) {
     const message = document.createElement('div');
     const model = content.model ?? review.model;
     const effort = content.effort ?? review.effort;
-    message.textContent = content.status === 'local' ? content.message
+    message.textContent = (content.status === 'local' || content.method === 'word_math') ? content.message
       : [content.message, model || '默认模型', effort || '默认强度'].join(' · ');
     if (content.scope) message.textContent += ' · ' + content.scope;
     result.appendChild(message);
@@ -1685,7 +1798,8 @@ function showReview(result, review = {}) {
       figures.textContent = review.figures;
       result.appendChild(figures);
     }
-    for (const [key, title] of [['checks', '初稿内容核对'], ['recheck', '修订副本核对']]) {
+    const firstTitle = review.revision ? '局部修改复查' : '初稿内容核对';
+    for (const [key, title] of [['checks', firstTitle], ['recheck', '修订副本核对']]) {
       if (!content[key]?.length) continue;
       const details = document.createElement('details');
       const summary = document.createElement('summary');
@@ -1719,15 +1833,41 @@ function showReview(result, review = {}) {
   }
 }
 
+function showRetainedResult(files, review, runState, revising) {
+  showResult(files, review);
+  $('result').classList.add('incomplete');
+  if (revising) {
+    $('resultTitle').textContent = '已保留的原稿';
+    $('reviewSummary').textContent = runState === 'canceled'
+      ? '可以继续调整修改要求后重试。'
+      : '请查看运行日志中的失败原因，调整修改要求后重试。';
+    $('reviewSummary').hidden = false;
+  } else {
+    $('resultTitle').textContent = '保留的报告 · ' + (runState === 'failed' ? '本次运行未完成' : '已中止');
+  }
+}
+
 function showResult(files, review = {}) {
   showReview($('reviewResult'), review);
+  $('checkDetails').open = false;
+  $('checkDetails').hidden = $('reviewResult').hidden;
+  const content = review.content || {};
+  const checks = content.second?.recheck || content.recheck || content.checks || [];
+  const missing = checks.filter(check => check.status !== 'pass' && check.category === 'missing');
+  const summary = [content.message, review.message];
+  if (content.diff?.length && content.method !== 'word_math') summary.unshift('已修改 ' + content.diff.length + ' 处');
+  if (missing.length) summary.push('待补材料 ' + missing.length + ' 项');
+  $('reviewSummary').textContent = summary.filter(Boolean).join(' · ');
+  $('reviewSummary').hidden = !$('reviewSummary').textContent;
+  $('revisionPanel').hidden = $('versionDetails').hidden = true;
+  refreshVersions();
   const box = $('result');
   const actions = $('resultActions');
   actions.innerHTML = '';
   const docx = files.find((f) => f.name.toLowerCase().endsWith('.docx'));
   const pdf = files.find((f) => f.name.toLowerCase().endsWith('.pdf'));
   $('resultTitle').textContent = docx
-    ? `✅ 报告已完成：${docx.name}（${docx.size}）`
+    ? `✅ ${review.revision ? '已另存修订版' : '报告已完成'}：${docx.name}（${docx.size}）`
     : '⚠ 运行结束，但没在输出目录找到 DOCX';
 
   const mk = (label, cls, fn) => {
@@ -1738,11 +1878,153 @@ function showResult(files, review = {}) {
     actions.appendChild(b);
   };
   if (docx && review.pdf_requested && !pdf) $('resultTitle').textContent = '⚠ Word 已生成，PDF 未完成';
-  if (docx) mk('📖 打开报告', 'primary', () => openTarget('docx'));
-  if (pdf) mk('📕 打开 PDF', 'ghost', () => openTarget('pdf'));
+  box.classList.toggle('incomplete', !docx || (!!review.pdf_requested && !pdf));
+  if (docx) mk('打开 Word', 'primary', () => openTarget('docx'));
+  if (pdf) mk('打开 PDF', 'ghost', () => openTarget('pdf'));
   if (docx && !pdf) mk('导出 PDF', 'ghost', exportPdf);
-  mk('📂 输出目录', 'ghost', () => openTarget('out'));
+  mk('输出目录', 'ghost', () => openTarget('out'));
   box.hidden = false;
+}
+
+function resetRevisions() {
+  state.revising = false;
+  state.versionTicket = null;
+  state.readingVersions = false;
+  state.previewVersion = '';
+  state.externalVersion = false;
+  $('revisionText').value = '';
+  $('revisionBase').replaceChildren();
+  $('reportDraft').hidden = $('revisionPanel').hidden = $('versionDetails').hidden = true;
+  $('versionDetails').open = false;
+}
+
+async function openVersion(id, format) {
+  try {
+    await api('/api/task/' + state.taskId + '/version/open', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id, format}),
+    });
+  } catch (error) {
+    toast('打开版本失败：' + error.message, 5500);
+  }
+}
+
+function revisionHint() {
+  const selected = $('revisionBase').value;
+  const hint = $('revisionHint');
+  if (selected) hint.textContent = '基于所选历史版本另存，当前版本仍可查看。';
+  else if (state.externalVersion) hint.textContent = '当前 Word 包含手动编辑或来自旧任务，将在副本上修改。';
+  else hint.textContent = '修改后另存版本。需要补充图片时，先在材料区导入。';
+}
+
+async function refreshVersions(running = false, draftId = '') {
+  const taskId = state.taskId;
+  if (!taskId || (running && state.readingVersions)) return;
+  const ticket = state.versionTicket = Symbol();
+  state.readingVersions = true;
+  let data;
+  try {
+    data = await api('/api/task/' + taskId + '/versions', {signal: AbortSignal.timeout(10000)});
+  } catch (error) {
+    if (!running && taskId === state.taskId && ticket === state.versionTicket) {
+      toast('读取历史版本失败：' + error.message, 5000);
+    }
+    return;
+  } finally {
+    if (ticket === state.versionTicket) state.readingVersions = false;
+  }
+  if (taskId !== state.taskId || ticket !== state.versionTicket || running !== state.running) return;
+  const list = data.versions || [];
+  if (running) {
+    const draft = list.find(item => item.docx && item.id === draftId) || list.find(item => item.docx);
+    if (!draft) return;
+    state.previewVersion = draft.id;
+    const prior = draft.id !== draftId || state.revising;
+    $('draftLabel').textContent = prior ? '后台处理中，可先查看已保存的版本' : '初稿已生成，正在后台检查';
+    $('btnOpenDraft').textContent = prior ? '查看已保存版本' : '打开初稿';
+    $('btnOpenDraft').onclick = () => openVersion(draft.id, 'docx');
+    $('reportDraft').hidden = false;
+    return;
+  }
+  state.externalVersion = !!data.external;
+  const select = $('revisionBase');
+  const previousBase = $('revisionText').value.trim() && select.value;
+  select.replaceChildren(new Option(data.external ? '以当前 Word 为基础' : '以当前版本为基础', ''));
+  const container = $('versionList');
+  container.replaceChildren();
+  for (const item of list) {
+    const title = [item.label, item.created?.slice(0, 19).replace('T', ' ')].filter(Boolean).join(' · ');
+    if (item.docx) select.add(new Option(title, item.id));
+    const row = document.createElement('div');
+    row.className = 'version-row';
+    const description = document.createElement('div');
+    description.textContent = (item.id === data.current_id ? '当前 · ' : '') + title;
+    if (item.summary) {
+      const caption = document.createElement('div');
+      caption.className = 'muted small';
+      caption.textContent = item.summary;
+      description.appendChild(caption);
+    }
+    row.appendChild(description);
+    for (const format of ['docx', 'pdf']) {
+      if (!item[format]) continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn ghost small';
+      button.textContent = format === 'pdf' ? 'PDF' : 'Word';
+      button.onclick = () => openVersion(item.id, format);
+      row.appendChild(button);
+    }
+    container.appendChild(row);
+  }
+  $('versionDetails').hidden = !list.length;
+  if (previousBase && list.some(item => item.id === previousBase && item.docx)) select.value = previousBase;
+  select.hidden = select.options.length === 1;
+  $('revisionPanel').hidden = !data.can_revise;
+  revisionHint();
+}
+
+async function reviseReport() {
+  const instruction = $('revisionText').value.trim();
+  if (!instruction) {
+    $('revisionText').focus();
+    return toast('请写下希望修改的内容');
+  }
+  if (!await materialSave) return toast('请先重新保存材料顺序');
+  if (reportModels.loading) return toast('请等待模型列表加载完成');
+  const driver = $('fDriver').value;
+  const payload = {
+    instruction, base_id: $('revisionBase').value || undefined,
+    driver, ...reportModels.modelSelection(), api_key: driver === 'dsh' ? $('fApiKey').value.trim() : '',
+    export_pdf: $('fPdf').checked, review_pdf: $('fReview').checked,
+    content_review: $('fContent').checked, image_review: $('fPhotos').checked,
+  };
+  $('revisionPanel').inert = true;
+  try {
+    await api('/api/task/' + state.taskId + '/revise', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    $('revisionPanel').inert = false;
+    refreshVersions();
+    throw error;
+  }
+  state.logSeq = 0;
+  state.hasSettings = true;
+  state.running = state.revising = true;
+  $('result').hidden = true;
+  $('btnRun').disabled = $('fDriver').disabled = true;
+  reportModels.lockModelControls(true);
+  $('btnPause').hidden = true;
+  $('btnCancel').hidden = false;
+  $('logbox').hidden = false;
+  $('log').textContent = '';
+  $('logState').textContent = '修改中…';
+  $('runHint').textContent = '正在修改报告';
+  resetProgress();
+  setState('running', '修改中…');
+  setProgress({revision: true, stage: '正在准备修改副本', state: 'running'});
+  pollLog();
 }
 
 async function openTarget(target) {
@@ -1756,12 +2038,14 @@ async function openTarget(target) {
 }
 
 async function exportPdf() {
+  const taskId = state.taskId;
   toast('正在用本机 Word 转 PDF…', 6000);
   try {
-    const r = await api(`/api/task/${state.taskId}/pdf`, { method: 'POST' });
+    await api('/api/task/' + taskId + '/pdf', { method: 'POST' });
+    if (taskId !== state.taskId || state.running) return;
     toast('PDF 已导出');
-    const data = await api(`/api/task/${state.taskId}`);
-    showResult(data.task.files || [], data.task.progress?.review);
+    const data = await api('/api/task/' + taskId);
+    if (taskId === state.taskId && !state.running) showResult(data.task.files || [], data.task.progress?.review);
   } catch (e) { toast(`导出失败：${e.message}`); }
 }
 
@@ -2023,14 +2307,16 @@ function applyNoteTask(task, syncFields = true) {
     $('nApiKey').value = '';
     $('nPermission').value = 'workspace-write';
     $('nCourseFolder').value = $('nPaperFolder').value = '';
+    closeAdvanced('n');
     $('nContent').checked = o.content_review !== false;
     setQuality('n',o);
-    $('nBudget').value = o.token_budget || '';
+    noteState.tokenBudget = Number(o.token_budget || 0);
     $('nPdf').checked = o.export_pdf !== false;
     $('nReview').checked = $('nPdf').checked && o.review_pdf !== false;
     noteState.review = task.progress?.review || {};
-    $('nDriver').value = o.driver || 'dsh';
-    noteModels.loadModels(o);
+    noteState.hasSettings = !!o.driver;
+    $('nDriver').value = o.driver || state.defaultDriver;
+    noteModels.loadModels(o.driver ? o : undefined);
     if (o.permission_mode && [...$('nPermission').options].some((x) => x.value === o.permission_mode)) {
       $('nPermission').value = o.permission_mode;
     }
@@ -2301,7 +2587,6 @@ async function noteRun() {
   noteState.logSeq = 0;
   setState('running', '写笔记中…');
   $('nLogState').textContent = '启动中…';
-  noteModels.rememberModel();
   $('nDriver').disabled = true;
   noteModels.lockModelControls(true);
   $('nRun').disabled = true;
@@ -2320,7 +2605,7 @@ async function noteRun() {
         export_pdf: $('nPdf').checked,
         review_pdf: $('nReview').checked,
         content_review: $('nContent').checked,
-        token_budget: $('nBudget').value,
+        token_budget: noteState.tokenBudget || 0,
         ...qualityOptions('n'),
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
@@ -2330,6 +2615,7 @@ async function noteRun() {
       }),
     });
     noteState.running = true;
+    noteState.hasSettings = true;
     pollNoteLog();
   } catch (e) {
     toast(e.message);
@@ -2360,7 +2646,6 @@ async function noteResume() {
   }
   $('nPauseBox').hidden = true;
   $('nResult').hidden = true;
-  noteModels.rememberModel();
   $('nDriver').disabled = true;
   noteModels.lockModelControls(true);
   $('nRun').disabled = true;
@@ -2397,7 +2682,7 @@ async function noteResume() {
         export_pdf: $('nPdf').checked,
         review_pdf: $('nReview').checked,
         content_review: $('nContent').checked,
-        token_budget: $('nBudget').value,
+        token_budget: noteState.tokenBudget || 0,
         ...qualityOptions('n'),
         driver: $('nDriver').value,
         ...noteModels.modelSelection(),
@@ -2406,6 +2691,7 @@ async function noteResume() {
         chapters: collectNoteChaptersForRun(),
       }),
     });
+    noteState.hasSettings = true;
     pollNoteLog();
   } catch (e) {
     noteState.running = false;
@@ -2690,7 +2976,7 @@ async function exportNote(format, recheck = false) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        token_budget: $('nBudget').value,
+        token_budget: noteState.tokenBudget || 0,
         ...qualityOptions('n'),
         format, driver, background: true, review_pdf: review, content_review: content,
         ...noteModels.modelSelection(),
@@ -2767,11 +3053,9 @@ function blankNoteTask() {
   $('nPermission').value = 'workspace-write';
   $('nPauseBox').hidden = $('nCourseWarn').hidden = $('nPaperWarn').hidden = true;
   noteState.review = {};
-  setQuality('n'); $('nBudget').value = '';
-  $('nContent').checked = true;
-  $('nPdf').checked = true;
-  $('nReview').checked = true;
-  $('nReview').disabled = false;
+  noteState.hasSettings = false;
+  noteState.tokenBudget = 0;
+  applyDefaults('n');
   $('nDriver').value = state.defaultDriver;
   noteModels.updateDriverUI();
   noteModels.loadModels();
@@ -2825,10 +3109,6 @@ const REPLAY_DEFAULTS = {
   generic: 'launch\nwait 8\nshot 启动界面\nwait 5\nshot 运行结果\nkill',
 };
 
-function enableReplayCard(on) {
-  $('card2b').classList.toggle('disabled', !on);
-}
-
 function runnerSel() { return $('rRunner').value; }
 
 function guessRunner() {
@@ -2857,7 +3137,7 @@ function renderReplayFiles() {
 }
 
 async function loadReplayEnv(force = false) {
-  if (!state.taskId) return;
+  if (!state.taskId || !$('card2b').open) return;
   renderReplayFiles();
   if (!force && rstate.env) return;
   try {
@@ -2972,6 +3252,7 @@ function replayRestore(replay) {
   renderReplayArtifacts(replay.artifacts || []);
   if (replay.state && replay.state !== 'idle') setReplayProgress(replay);
   if (replay.state === 'running' && !rstate.running) {
+    $('fAdvanced').open = $('card2b').open = true;
     $('rLogbox').hidden = false;
     setReplayRunning(true);
     pollReplay();
@@ -2993,10 +3274,7 @@ async function startReplay() {
   if (rstate.running) return toast('复现已经在进行中了');
   if (state.running) return toast('报告正在生成中，不能同时复现');
   if (noteState.running) return toast('复习笔记正在生成中，不能同时复现');
-  if (!state.taskId) {
-    const tid = await makeCover(true);
-    if (!tid) return;
-  }
+  if (!await ensureReportTask()) return;
   const plan = {
     runner: runnerSel(),
     file: $('rFile').value,
@@ -3077,6 +3355,165 @@ async function testShot() {
 }
 
 /* ---------------- 设置面板 ---------------- */
+function applyDefaults(prefix) {
+  const driver = state.defaultDriver;
+  const saved = storedPreference('reportwriter.defaults.' + driver) || {};
+  const settings = saved[prefix] || {};
+  closeAdvanced(prefix);
+  setQuality(prefix, settings);
+  $(prefix+'Pdf').checked = settings.export_pdf !== false;
+  $(prefix+'Review').checked = settings.review_pdf !== false && $(prefix+'Pdf').checked;
+  $(prefix+'Content').checked = settings.content_review !== false;
+  if (prefix === 'f') $('fPhotos').checked = !!settings.image_review;
+}
+
+function defaultOptionFields(prefix, settings) {
+  const box = document.createElement('div');
+  const title = document.createElement('h4');
+  title.textContent = prefix === 'f' ? '实验报告' : '复习笔记';
+  box.appendChild(title);
+  for (const [key, caption] of [['Strategy', '生成策略'], ['Detail', '篇幅']]) {
+    const field = document.createElement('label');
+    field.className = 'field';
+    const label = document.createElement('span');
+    label.textContent = caption;
+    const select = $(prefix+key).cloneNode(true);
+    select.id = 'default'+prefix+key;
+    select.value = settings[key.toLowerCase()] || select.options[0].value;
+    field.append(label, select);
+    box.appendChild(field);
+  }
+  const checks = [
+    ['Pdf', prefix === 'f' ? '导出 PDF' : '导出整合 Word 和 PDF', settings.export_pdf !== false],
+    ['Content', '独立内容复核', settings.content_review !== false],
+    ['Review', '逐页检查 PDF', settings.review_pdf !== false],
+  ];
+  if (prefix === 'f') checks.push(['Photos', '独立核对实验原图', !!settings.image_review]);
+  for (const [key, caption, enabled] of checks) {
+    const label = document.createElement('label');
+    label.className = 'chk';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = 'default'+prefix+key;
+    input.checked = enabled;
+    label.append(input, document.createTextNode(caption));
+    box.appendChild(label);
+  }
+  const pdf = box.querySelector('#default'+prefix+'Pdf');
+  const review = box.querySelector('#default'+prefix+'Review');
+  pdf.onchange = () => { review.disabled = !pdf.checked; };
+  pdf.onchange();
+  return box;
+}
+
+function defaultModelFields(prefix, models, selected) {
+  const box = document.createElement('div');
+  box.className = 'preference-model';
+  const title = document.createElement('h4');
+  title.textContent = prefix === 'f' ? '报告' : '笔记';
+  const grid = document.createElement('div');
+  grid.className = 'config-grid';
+  box.append(title, grid);
+  for (const [key, caption] of [['model', '写作模型'], ['review_model', '复核模型']]) {
+    const effortKey = key === 'model' ? 'effort' : 'review_effort';
+    const modelSelect = document.createElement('select');
+    const effort = document.createElement('select');
+    const field = (name, label, control) => {
+      const wrap = document.createElement('label');
+      wrap.className = 'field';
+      const span = document.createElement('span');
+      span.textContent = label;
+      control.id = 'default'+prefix+name;
+      wrap.append(span, control);
+      grid.appendChild(wrap);
+    };
+    const fallback = key === 'model' ? '沿用执行器默认设置' : '沿用写作模型与思考强度';
+    fillModels(models, modelSelect, selected[key], '', fallback);
+    // A temporarily unavailable driver must not erase saved choices on an unrelated save.
+    if (selected[key] && !modelSelect.value) {
+      modelSelect.add(new Option(selected[key] + '（未检测到）', selected[key], true, true));
+    }
+    modelSelect.onchange = () => {
+      fillEfforts(models, modelSelect, effort);
+      effort.disabled = !modelSelect.value;
+    };
+    modelSelect.onchange();
+    if (selected[effortKey] && modelSelect.value) {
+      if (![...effort.options].some(o => o.value === selected[effortKey])) {
+        effort.add(new Option(selected[effortKey] + '（未检测到）', selected[effortKey]));
+      }
+      effort.value = selected[effortKey];
+    }
+    field(key, caption, modelSelect);
+    field(effortKey, key === 'model' ? '思考强度' : '复核思考强度', effort);
+  }
+  return box;
+}
+
+function toggleModelDefaults() {
+  const shared = $('sameDefaults').checked;
+  const [reports, notes] = $('defaultModels').children;
+  if (!reports || !notes) return;
+  reports.querySelector('h4').hidden = shared;
+  notes.hidden = shared;
+}
+
+async function loadModelDefaults() {
+  const driver = $('defaultDriver').value;
+  const ticket = configState.catalog = Symbol();
+  const saved = storedPreference('reportwriter.defaults.' + driver) || {};
+  const report = modelDefaults(driver, false);
+  const notes = modelDefaults(driver, true);
+  $('sameDefaults').checked = saved.shared ?? (JSON.stringify(report) === JSON.stringify(notes));
+  $('defaultOptions').replaceChildren(defaultOptionFields('f', saved.f || {}), defaultOptionFields('n', saved.n || {}));
+  $('configSave').disabled = true;
+  $('defaultModels').textContent = '读取模型中…';
+  let models = [];
+  try {
+    const data = await api('/api/models?driver=' + encodeURIComponent(driver), {signal: AbortSignal.timeout(12000)});
+    models = data.models || [];
+  } catch (error) {
+    if (ticket === configState.catalog) toast('模型列表暂时不可用，已保留原设置。');
+  }
+  if (ticket !== configState.catalog) return;
+  $('defaultModels').replaceChildren(defaultModelFields('f', models, report), defaultModelFields('n', models, notes));
+  toggleModelDefaults();
+  $('configSave').disabled = false;
+}
+
+function saveDefaults(driver) {
+  const shared = $('sameDefaults').checked;
+  const saved = {shared};
+  for (const prefix of ['f', 'n']) {
+    const modelPrefix = shared ? 'f' : prefix;
+    const selection = {};
+    for (const name of ['model', 'effort', 'review_model', 'review_effort']) {
+      selection[name] = $('default'+modelPrefix+name).value;
+    }
+    const key = prefix === 'f' ? 'reportwriter.' : 'reportwriter.notes.';
+    localStorage.setItem(key + driver, JSON.stringify(selection));
+    const read = name => $('default'+prefix+name);
+    const rounds = read('Strategy').value === '质量优先' ? 2 : 1;
+    saved[prefix] = {
+      detail: read('Detail').value, strategy: read('Strategy').value,
+      export_pdf: read('Pdf').checked, review_pdf: read('Review').checked,
+      content_review: read('Content').checked, image_review: prefix === 'f' && read('Photos').checked,
+      content_rounds: rounds, layout_rounds: rounds,
+    };
+  }
+  localStorage.setItem('reportwriter.defaults.' + driver, JSON.stringify(saved));
+}
+
+function initDefaultsPanel() {
+  const driver = $('defaultDriver');
+  const choices = configState.fields.find(f => f.key === 'default_driver').options;
+  driver.replaceChildren(...choices.map(option => new Option(option.label, option.value)));
+  driver.value = configState.values.default_driver || state.defaultDriver;
+  driver.onchange = loadModelDefaults;
+  $('sameDefaults').onchange = toggleModelDefaults;
+  loadModelDefaults();
+}
+
 async function openConfigPanel() {
   try {
     const d = await api('/api/config');
@@ -3085,6 +3522,7 @@ async function openConfigPanel() {
     configState.effective = d.effective || {};
     configState.path = d.path || '';
     renderConfigFields();
+    initDefaultsPanel();
     $('configWarn').hidden = true;
     $('configWarn').textContent = '';
     $('configPath').textContent = configState.path;
@@ -3104,6 +3542,7 @@ function renderConfigFields() {
   box.innerHTML = '';
   const groups = new Map();
   for (const f of configState.fields) {
+    if (f.key === 'default_driver') continue;
     if (!groups.has(f.group)) groups.set(f.group, []);
     groups.get(f.group).push(f);
   }
@@ -3175,7 +3614,7 @@ function renderConfigFields() {
 }
 
 function collectConfigValues() {
-  const values = {};
+  const values = {default_driver: $('defaultDriver').value};
   document.querySelectorAll('#configFields [data-key]').forEach((el) => {
     const key = el.dataset.key;
     if (el.type === 'checkbox') values[key] = el.checked;
@@ -3232,6 +3671,9 @@ function applyConfigResponse(d) {
 
 async function saveConfigPanel() {
   const values = collectConfigValues();
+  $('configSave').disabled = true;
+  $('preferenceGroup').inert = true;
+  $('configReload').disabled = true;
   try {
     const d = await api('/api/config', {
       method: 'POST',
@@ -3242,6 +3684,19 @@ async function saveConfigPanel() {
     configState.effective = d.effective || {};
     renderConfigFields();
     applyConfigResponse(d);
+    state.defaultDriver = values.default_driver;
+    try {
+      saveDefaults(state.defaultDriver);
+    } catch {
+      throw new Error('运行环境已保存，浏览器未能保存模型偏好。请检查本地存储权限。');
+    }
+    for (const [prefix, owner, controls] of [['f', state, reportModels], ['n', noteState, noteModels]]) {
+      if (owner.running || owner.hasSettings) continue;
+      $(prefix+'Driver').value = state.defaultDriver;
+      applyDefaults(prefix);
+      controls.updateDriverUI();
+      controls.loadModels();
+    }
     const warn = $('configWarn');
     if (d.warnings && d.warnings.length) {
       warn.hidden = false;
@@ -3253,6 +3708,10 @@ async function saveConfigPanel() {
     toast(d.restart ? '设置已保存；部分设置需重启软件生效' : '设置已保存', 3600);
   } catch (e) {
     toast(`保存失败：${e.message}`, 4200);
+  } finally {
+    $('configSave').disabled = false;
+    $('preferenceGroup').inert = false;
+    $('configReload').disabled = false;
   }
 }
 
@@ -3391,12 +3850,14 @@ function blankTask() {
     if (el.tagName === 'SELECT') el.selectedIndex = 0;
     else el.value = el.type === 'color' ? '#C41E23' : '';
   }
-  for (const id of ['fApiKey','fOutName','pasteText','fExtra','fBudget','folderPath','rExe','rArgs','rWindow']) $(id).value = '';
+  for (const id of ['fApiKey','fOutName','pasteText','fExtra','folderPath','rExe','rArgs','rWindow']) $(id).value = '';
   $('fCoverHistory').value = '';
+  resetRevisions();
   $('fCourseKey').value = 'auto';
   $('fPermission').value = 'workspace-write';
-  $('fPhotos').checked = false;
-  setQuality('f'); $('fPdf').checked = $('fReview').checked = $('fContent').checked = true;
+  state.hasSettings = false;
+  state.tokenBudget = state.simBudget = 0;
+  applyDefaults('f');
   $('pauseBox').hidden = $('matWarn').hidden = true;
   state.lastFiles = [];
   state.pasteAtRun = '';
@@ -3411,11 +3872,9 @@ function blankTask() {
   state.coverTemplate = null;
   renderMats();
   renderTemplate();
-  $('coverState').textContent = '尚未生成';
+  $('coverState').textContent = '';
   setReportDate();
   $('card2').classList.remove('disabled');
-  $('card3').classList.add('disabled');
-  enableReplayCard(false);
   resetReplayUI();
   tpl.id = null;
   tpl.name = '';
@@ -3493,6 +3952,8 @@ async function boot() {
         if (!available.some(d => d.id === option.value)) option.textContent += '（未检测到）';
       }
     }
+    applyDefaults('n');
+    applyDefaults('f');
     noteModels.loadModels();
     reportModels.loadModels();
     reportModels.refreshAuthLine();
@@ -3687,10 +4148,11 @@ $('tplInput').onchange = async () => {
 };
 
 /* ---------------- 自动复现事件 ---------------- */
+$('card2b').ontoggle = () => loadReplayEnv();
 $('rRunner').addEventListener('change', () => { fillDefaultSteps(); loadReplayEnv(); });
 $('rFile').addEventListener('change', () => { rstate.stepsDirty = false; fillDefaultSteps(); });
 $('rSteps').addEventListener('input', () => { rstate.stepsDirty = true; });
-$('btnReplay').onclick = startReplay;
+$('btnReplay').onclick = () => launchOnce(startReplay);
 $('btnReplayStop').onclick = stopReplay;
 $('btnTestShot').onclick = testShot;
 $('btnReplayEnv').onclick = () => { loadReplayEnv(true); toast('已刷新串口与软件探测结果'); };
@@ -3784,6 +4246,8 @@ $('fReview').onchange = () => {
   reportModels.updateModelHint();
 };
 $('btnRun').onclick = () => launchOnce(runTask);
+$('btnRevise').onclick = () => launchOnce(reviseReport);
+$('revisionBase').onchange = revisionHint;
 $('fPdf').onchange = () => {
   if (!$('fPdf').checked) $('fReview').checked = false;
   reportModels.updateModelHint();
@@ -3881,7 +4345,8 @@ $('btnQuit').onclick = async () => {
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     if (e.repeat || e.isComposing || busyUI() || document.querySelector('.modal:not([hidden])')) return;
-    const button = $(state.mode === 'notes' ? 'nRun' : 'btnRun');
+    const revise = state.mode === 'report' && e.target === $('revisionText');
+    const button = revise ? $('btnRevise') : $(state.mode === 'notes' ? 'nRun' : 'btnRun');
     if (button.disabled || !button.getClientRects().length || button.closest('.disabled')) return;
     e.preventDefault();
     button.click();

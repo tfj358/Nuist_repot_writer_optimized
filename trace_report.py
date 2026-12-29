@@ -13,7 +13,8 @@ def cases(info):
 
 def origin(result):
     engine = result["engine"]
-    if "Multisim" in engine:return "等效电路仿真","Multisim"
+    if "Multisim" in engine:
+        return "等效电路仿真", "Multisim"
     if "ModelSim" in engine:
         return "等效功能仿真", "ModelSim"
     if "ngspice" in engine:
@@ -363,6 +364,9 @@ def add_samples(obj, prefix, result, wave):
         hidden=False,
         caption=f"{ref}  {engine} {kind}关键采样（{samples.get('legend', '状态为二进制，* 表示采样前初始化')}）",
     )
+    if result.get("profile") == "serial101_bcd":
+        # Preserve the full transition string by narrowing the two one-bit columns.
+        table["_rw_proportions"] = [2, 2.2, 2, 1.25, 2.65, 1.25, 2, 2]
     evidence[:] = [
         r for r in evidence if not isinstance(r, dict) or r.get("trace_id") != label
     ]
