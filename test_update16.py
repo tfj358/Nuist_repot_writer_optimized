@@ -220,13 +220,17 @@ class TestTransient(unittest.TestCase):
                 raise ValueError("failed")
             return net
 
-        with patch("nonlinear._trial", side_effect=first):
+        with (
+            patch("nonlinear._trial", side_effect=first),
+            patch("nonlinear.time.sleep"),
+        ):
             result = nl.run(
                 self.task, self.w, "reltol=1e-5", [], 1, Path("powershell.exe")
             )
         self.assertEqual(result, "reltol=1e-4")
         self.assertEqual((self.w / "failed-network.cir").read_text(), "reltol=1e-5")
         self.assertTrue((self.w / "failed-simulation.log").is_file())
+        self.assertTrue((self.w / "failed-2-simulation.log").is_file())
 
     def test_forced_oscillation_rejected(self):
         with self.assertRaises(ValueError):

@@ -781,7 +781,7 @@ def execute(t, opts):
         for p in wd.rglob("*")
         if p.is_file()
         and re.fullmatch(
-            r"(?:target-[1-8]/)?(?:attempt-[1-3]/variant-[0-8]/(?:design\.json|summary\.csv|results\.json|case-(?:[1-9]|1[0-6])/(?:(?:slow|initial|tol-[01])/)?(?:(?:grid-[0-3]|cross)/(?:(?:failed-)?(?:network\.cir|simulation\.log)|trace\.csv\.gz|metrics\.json)|metrics\.json))|sweep\.png)|(?:target-[1-8]/)?(?:stage-[1-4]/)?(?:(?:sources|result|spec|expanded|design-[1-3])\.json|(?:wave|circuit|boundary|source|detector|counter|stage-[1-4]|theory_state|theory_wave)\.png|theory\.csv|(?:attempt-[1-3]|source|detector|counter)/(?:spec\.json|design\.v|testbench\.v|network\.cir|trace\.csv|trace\.vcd|simulation\.log))",
+            r"(?:target-[1-8]/)?(?:attempt-[1-3]/variant-[0-8]/(?:design\.json|summary\.csv|results\.json|case-(?:[1-9]|1[0-6])/(?:(?:slow|initial|tol-[01])/)?(?:(?:grid-[0-3]|cross)/(?:(?:failed-(?:2-)?)?(?:network\.cir|simulation\.log)|trace\.csv\.gz|metrics\.json)|metrics\.json))|sweep\.png)|(?:target-[1-8]/)?(?:stage-[1-4]/)?(?:(?:sources|result|spec|expanded|design-[1-3])\.json|(?:wave|circuit|boundary|source|detector|counter|stage-[1-4]|theory_state|theory_wave)\.png|theory\.csv|(?:attempt-[1-3]|source|detector|counter)/(?:spec\.json|design\.v|testbench\.v|network\.cir|trace\.csv|trace\.vcd|simulation\.log))",
             p.relative_to(wd).as_posix(),
         )
     }

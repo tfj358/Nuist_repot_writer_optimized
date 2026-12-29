@@ -292,23 +292,28 @@ def netlist(s, d, j, refine=0, start="zero", extend=1, method="gear"):
 
 
 def run(t, folder, net, cols, stop, tool):
-    try:
+    if tool.name.lower() != "powershell.exe" or "reltol=1e-5" not in net:
         return _trial(t, folder, net, cols, stop, tool)
-    except ValueError:
-        log = folder / "simulation.log"
-        if (
-            tool.name.lower() != "powershell.exe"
-            or not log.is_file()
-            or b"internal simulation error" not in log.read_bytes().lower()
-            or "reltol=1e-5" not in net
-        ):
-            raise
-        # Keep the exact failed deck and diagnostics. Never alter acceptance limits.
-        for f in (log, folder / "network.cir"):
-            f.replace(folder / ("failed-" + f.name))
-        return _trial(
-            t, folder, net.replace("reltol=1e-5", "reltol=1e-4"), cols, stop, tool
-        )
+    # A fresh instance can fail on the same deck on different runs. First
+    # retry unchanged, then adjust solver tolerance once. Never move criteria.
+    for attempt in range(3):
+        if t.run.cancel_requested:
+            raise InterruptedError
+        deck = net if attempt < 2 else net.replace("reltol=1e-5", "reltol=1e-4")
+        try:
+            return _trial(t, folder, deck, cols, stop, tool)
+        except ValueError:
+            log = folder / "simulation.log"
+            if (
+                attempt == 2
+                or not log.is_file()
+                or b"internal simulation error" not in log.read_bytes().lower()
+            ):
+                raise
+            prefix = "failed-" if attempt == 0 else "failed-2-"
+            for f in (log, folder / "network.cir"):
+                f.replace(folder / (prefix + f.name))
+            time.sleep(1.0 + attempt)
 
 
 def _trial(t, folder, net, cols, stop, tool):
@@ -715,7 +720,7 @@ def summary(res, js):
         if r.get("cross"):
             row["cross"] = r["cross"]
             if r.get("cross_retry"):
-                row["cross_retry"] = "Multisim 内部错误，reltol 由 1e-5 调至 1e-4 重试"
+                row["cross_retry"] = r["cross_retry"]
         if r.get("supplement"):
             row["slow_scan"] = r["supplement"]
         rows.append(row)
@@ -799,7 +804,12 @@ def evaluate_set(t, opts, folder, s, d, js, tool):
                     ext = r.get("extension", 1)
                     net, cols = netlist(s, d, j, r.get("grid", 1), extend=ext)
                     alt, _ = run(t, p / "cross", net, cols, j["stop"] * ext, other)
-                    r["cross_retry"] = (p / "cross/failed-simulation.log").is_file()
+                    if (p / "cross/failed-simulation.log").is_file():
+                        r["cross_retry"] = (
+                            "独立实例重试后将 reltol 调至 1e-4"
+                            if (p / "cross/failed-2-simulation.log").is_file()
+                            else "独立实例按原参数重试"
+                        )
                     m = measure(alt, j)
                     bad, _ = validate(j, m, m)
                     for k, *_ in j["checks"]:
