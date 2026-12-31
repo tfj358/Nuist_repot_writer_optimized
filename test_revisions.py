@@ -340,3 +340,23 @@ class Revisions(unittest.TestCase):
             inspect.assert_called_once()
         self.assertTrue(rv.current_file(self.t).with_suffix('.pdf').exists())
         self.assertEqual(app.Task.load(self.t.path).progress()['stage'], '已另存修订版')
+
+    def test_bad_legacy_formula_preserves_original_after_restart(self):
+        self.render([dict(type='equation', text=r'G=\left|A_u\right|')])
+        doc = Document(self.target)
+        doc.paragraphs[-1].text = r'G=\left|A_u'
+        doc.save(self.target)
+        original = rv.digest(self.target)
+        self.t.review['docx_hash'] = original
+        with patch.object(app, 'ask_model') as model:
+            app.start_revision(self.t, dict(instruction='公式渲染有问题，改一下'))
+            limit = time.monotonic() + 10
+            while self.t.run.state == 'running' and time.monotonic() < limit:
+                time.sleep(.03)
+            self.assertEqual(self.t.run.state, 'failed')
+            model.assert_not_called()
+        restored = app.Task.load(self.t.path)
+        self.assertEqual(rv.digest(rv.current_file(restored)), original)
+        self.assertEqual(restored.progress()['stage'], '局部修改失败，已保留原稿')
+        self.assertEqual(restored.progress()['steps'], [])
+        self.assertEqual(restored.progress()['pct'], 0)
